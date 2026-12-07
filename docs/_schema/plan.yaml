@@ -1,0 +1,8 @@
+type: plan
+label: Plan
+description: What to build and how we'll know it worked.
+hash: [statement, checks]
+fields:
+  statement: { type: string, required: true }
+  checks:    { type: list,   required: true }
+body: notes

@@ -1,0 +1,37 @@
+name: writ and corpus
+description: Puts writ and corpus on PATH, built from their release tags and cached.
+
+inputs:
+  writ-version:
+    description: The writ tag to build.
+    default: v0.3.0
+  corpus-version:
+    description: The corpus tag to build.
+    default: v0.1.0
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/writ-tools
+        key: writ-tools-${{ runner.os }}-${{ runner.arch }}-writ-${{ inputs.writ-version }}-corpus-${{ inputs.corpus-version }}
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.27'
+        cache: false
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        WRIT_VERSION: ${{ inputs.writ-version }}
+        CORPUS_VERSION: ${{ inputs.corpus-version }}
+      run: |
+        GOBIN="$HOME/writ-tools" CGO_ENABLED=0 go install "github.com/pbleisch/writ/cmd/writ@$WRIT_VERSION"
+        GOBIN="$HOME/writ-tools" CGO_ENABLED=0 go install "github.com/pbleisch/corpus/cmd/corpus@$CORPUS_VERSION"
+
+    - shell: bash
+      run: echo "$HOME/writ-tools" >> "$GITHUB_PATH"
