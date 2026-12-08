@@ -14,4 +14,4 @@ fields:
 ## Notes
 
 Background: the docs are already indexed nightly, so search can
-read teh existing index. Ranking ideas are parked for version 2.
+read the existing index. Ranking ideas are parked for version 2.
