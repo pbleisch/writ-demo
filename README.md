@@ -96,11 +96,12 @@ bin/writ-demo start
 
 It resets the repository, opens a tmux window with four panes and starts the driver. With
 `--cc`, iTerm shows the panes as native panes (`tmux -CC`). The first time, the trusted agent pane
-asks whether to trust its folder: choose "Yes, I trust this folder". Claude Code remembers it.
+asks whether to trust its folder: choose "Yes, I trust this folder". Claude Code remembers it. The
+driver waits until you have answered.
 
 ```text
 ┌───────────────────────────┬───────────────────────────┐
-│ driver                    │ trusted agent: type here  │
+│ driver                    │ trusted agent             │
 │                           │                           │
 ├───────────────────────────┤                           │
 │ worker                    ├───────────────────────────┤
@@ -118,6 +119,16 @@ asks whether to trust its folder: choose "Yes, I trust this folder". Claude Code
 - **CI and pull requests**: refreshed every few seconds from GitHub. The two rulesets (on or off),
   the `writ` branch with its latest acts and whether it verifies, and each pull request of this
   run with its `writ check` state and verdict, newest first.
+
+Whenever the run waits for you, the driver pane shows a yellow bar, three rows tall:
+`▶ WAITING FOR YOU:` and then the keys it takes, such as `press ⏎ Enter for beat 3 · q quit`.
+The pane that wants your input gets a yellow title bar saying the same thing, and the keyboard
+focus. In beat 2 (and at the first-run folder question) that is the trusted agent pane, with
+`TYPE HERE: Approve the search plan.`; the driver gives the keyboard back once the act lands. Once
+you answer, the bar goes, so no finished wait looks like a live one. The yellow bars use black
+text, so they read the same on dark and light themes. With `NO_COLOR` set, the driver uses no
+colour, and the bars are bold reverse video instead. With `--cc`, iTerm shows the title bars
+only if it shows pane titles, but the keyboard focus still moves.
 
 Options for `start` and `run`:
 
