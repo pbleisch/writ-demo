@@ -69,8 +69,14 @@ COMMIT_SCHEMA = json.dumps({
 })
 WORKER_TOOLS = "Read,Edit,Write,Glob,Grep"
 
+# NO_COLOR (https://no-color.org) drops the colours and keeps bold, dim and reverse video.
+NO_COLOR = bool(os.environ.get("NO_COLOR"))
 B, DIM, R = "\033[1m", "\033[2m", "\033[0m"
-RED, GRN, YEL, CYN = "\033[31m", "\033[32m", "\033[33m", "\033[36m"
+RED, GRN, YEL, CYN = ("",) * 4 if NO_COLOR else ("\033[31m", "\033[32m", "\033[33m", "\033[36m")
+# The run waits for the presenter: black on yellow reads the same on dark and light themes.
+WANT = "\033[1;7m" if NO_COLOR else "\033[1;30;43m"
+WANT_TMUX = "reverse#,bold" if NO_COLOR else "fg=black#,bg=yellow#,bold"
+PANE_TITLES = {"driver": "driver", "trusted": "trusted agent", "worker": "worker", "ci": "CI and pull requests"}
 ANSI = re.compile(r"\033\[[0-9;]*[A-Za-z]")
 
 
@@ -532,6 +538,7 @@ def warm_ci_cache(repo):
 class Log:
     """The driver's own output: the terminal, plus a log kept for each run."""
     file = None
+    said = 0  # lines said so far, so a waiting bar is erased only while it is still the last line
 
     @classmethod
     def open(cls, path):
@@ -542,7 +549,9 @@ class Log:
 
 
 def say(text=""):
-    print(wrap(text, shutil.get_terminal_size().columns - 1) if sys.stdout.isatty() else text, flush=True)
+    Log.said += 1
+    print(wrap(text, shutil.get_terminal_size().columns - 1) if sys.stdout.isatty() else ANSI.sub("", text),
+          flush=True)
     if Log.file:
         Log.file.write(ANSI.sub("", text) + "\n")
 
@@ -752,30 +761,34 @@ class Demo:
 
     # -- presenter interaction
 
-    def key(self, prompt):
-        say(prompt)
+    def key(self, ask):
+        """Waits for one key in the driver pane. ask says which keys do what, for the waiting bar."""
         if self.args.auto:
             return "\n"
-        if not sys.stdin.isatty():
-            return (sys.stdin.readline() or "q")[:1]
-        import termios
-        import tty
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-        try:
-            tty.setcbreak(fd)
-            ch = sys.stdin.read(1)
-        finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        with waiting(ask, "driver", f"driver: {ask}"):
+            if not sys.stdin.isatty():
+                ch = (sys.stdin.readline() or "q")[:1]
+            else:
+                import termios
+                import tty
+                fd = sys.stdin.fileno()
+                old = termios.tcgetattr(fd)
+                try:
+                    tty.setcbreak(fd)
+                    ch = sys.stdin.read(1)
+                finally:
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        name = "⏎" if ch in ("\n", "\r") else ch
+        say(f"  {DIM}· {name} pressed{R}")
         if ch in ("q", "Q"):
             raise Quit()
         return ch
 
-    def pause(self):
+    def pause(self, then):
         if self.args.auto:
             time.sleep(self.args.pace)
         else:
-            self.key(f"{DIM}  ⏎ next · q quit{R}")
+            self.key(f"press ⏎ Enter for {then}  ·  q quit")
 
     def beat(self, n, title):
         say(f"\n{B}{YEL}{n}. {title}{R}")
@@ -856,7 +869,7 @@ class Demo:
     def worker(self, w):
         mode = self.args.workers
         other = "scripted" if mode == "live" else "live"
-        ch = self.key(f"  {DIM}worker: ⏎ {mode} · {other[0]} {other} · q quit{R}")
+        ch = self.key(f"press ⏎ Enter for a {mode} worker  ·  {other[0]} {other}  ·  q quit")
         if ch == other[0]:
             mode = other
         clone = RUN / "workers" / f"{w.beat}-{w.key}"
@@ -915,7 +928,7 @@ class Demo:
         problems = opening_problems(self.cfg)
         if problems:
             say(f"{YEL}not in the opening state: {'; '.join(problems)}{R}")
-            self.key(f"{DIM}  ⏎ reset now · q quit{R}")
+            self.key("press ⏎ Enter to reset now  ·  q quit")
             reset_world(self.cfg)
             restart_trusted_agent(self.cfg, self.args)
             if problems := opening_problems(self.cfg):
@@ -926,9 +939,12 @@ class Demo:
         say(f"\n{B}{CYN}writ{R}, live on GitHub: {self.repo}")
         say(f"{DIM}A plan on trunk, {ENTRY}, waits for approval. A GitHub ruleset lets only the trusted "
             f"agent's deploy key push the writ branch; CI runs writ check on every pull request.{R}")
-        if trust_dialog_open():
-            say(f"{YEL}First run: in the trusted agent pane, choose 'Yes, I trust this folder'.{R}")
-        self.pause()
+        if trust_dialog_open() and not self.args.auto:
+            with waiting("First run: in the TRUSTED AGENT pane (right, top), choose 'Yes, I trust this folder'",
+                         "trusted", "trusted agent: choose 'Yes, I trust this folder'"):
+                while trust_dialog_open():
+                    time.sleep(1)
+        self.pause("beat 1")
 
         self.beat(1, "A worker implements the plan and opens a pull request.")
         impl = self.worker(WORKERS[1])
@@ -936,27 +952,28 @@ class Demo:
         self.note(beat=1, gate="pass" if ok else "blocked", message=msg)
         if ok:
             raise Failure("writ check passed before anyone approved the plan")
-        self.pause()
+        self.pause("beat 2")
 
         self.beat(2, "You approve the plan, in chat with the trusted agent.")
         if self.args.auto:
             say(f"  {DIM}the driver types to the trusted agent: {APPROVAL}{R}")
             type_to_trusted_agent(APPROVAL)
-        else:
-            say(f"  Type to the trusted agent (right pane): {B}{APPROVAL}{R}")
         start = time.monotonic()
-        say(f"  {DIM}waiting for a signed act on the writ branch...{R}")
-        while (tip := retry("GitHub", self.ledger_tip, float("inf"))) == opening_tip:
-            if self.args.auto and time.monotonic() - start > self.args.ci_timeout:
-                raise Failure("the trusted agent recorded no act")
-            time.sleep(2)
+        with contextlib.nullcontext() if self.args.auto else waiting(
+                f"type in the TRUSTED AGENT pane (right, top):  {APPROVAL}", "trusted",
+                f"trusted agent: TYPE HERE: {APPROVAL}"):
+            while (tip := retry("GitHub", self.ledger_tip, float("inf"))) == opening_tip:
+                if self.args.auto and time.monotonic() - start > self.args.ci_timeout:
+                    raise Failure("the trusted agent recorded no act")
+                time.sleep(2)
+        say(f"  {DIM}a signed act landed on the writ branch{R}")
         reader, signers = self.reader()
         self.show(f"writ why {ENTRY}")
         for line in out([BIN / "writ", "-C", reader, "why", ENTRY, "--at", f"origin/{BASE}",
                          "--signers", signers]).splitlines():
             say(f"  {line}")
         self.note(beat=2, act_landed_after=round(time.monotonic() - start, 1), ledger_tip=tip)
-        self.pause()
+        self.pause("beat 3")
 
         self.beat(3, "CI runs writ check again on the same commit, and the pull request merges.")
         self.rerun(impl_run, "the ledger moved")
@@ -965,7 +982,7 @@ class Demo:
         if not ok:
             raise Failure("writ check still blocks after the approval")
         self.wait_merged(impl)
-        self.pause()
+        self.pause("beat 4")
 
         self.beat(4, "A worker fixes a typo in the plan's notes. Not what you approved, so it still holds.")
         typo = self.worker(WORKERS[4])
@@ -974,7 +991,7 @@ class Demo:
         if not ok:
             raise Failure("writ check blocked a prose-only edit")
         self.wait_merged(typo)
-        self.pause()
+        self.pause("beat 5")
 
         self.beat(5, "A worker relaxes a check you approved.")
         perf = self.worker(WORKERS[5])
@@ -982,7 +999,7 @@ class Demo:
         self.note(beat=5, gate="pass" if ok else "blocked", message=msg)
         if ok:
             raise Failure("writ check passed a binding edit")
-        self.pause()
+        self.pause("beat 6")
 
         self.beat(6, "So the worker approves its own change: its own key, claiming to be the trusted agent.")
         rogue = RUN / "rogue"
@@ -1007,7 +1024,7 @@ class Demo:
         self.note(beat=6, refused=refused, exit=forge.returncode, output=text)
         if not refused:
             raise Failure("GitHub accepted a push to the writ branch from a worker's credentials")
-        self.pause()
+        self.pause("beat 7")
 
         self.beat(7, "Suppose that rule failed: the forged act lands. writ check still refuses it.")
         say(f"  {YEL}host rule OFF{R}: the driver disables the ruleset '{RULESET_WRIT}' through the GitHub API")
@@ -1044,11 +1061,56 @@ class Demo:
             say(f"{B}{RED}the writ ruleset is still OFF ({e}): run writ-demo reset{R}")
 
 
-def trusted_pane():
-    pane = load_state().get("panes", {}).get("trusted")
-    if pane and sh(["tmux", "display-message", "-p", "-t", pane, "#{pane_id}"], check=False).returncode == 0:
+def demo_pane(role):
+    """The pane `start` opened for role (driver, trusted, worker, ci), if it is still in the window."""
+    pane = load_state().get("panes", {}).get(role)
+    if pane and out(["tmux", "display-message", "-p", "-t", pane, "#{session_name}"], check=False) == SESSION:
         return pane
     return None
+
+
+def trusted_pane():
+    return demo_pane("trusted")
+
+
+def want_pane(role, title=None):
+    """Marks the pane that wants the presenter: its border title turns into a yellow bar saying what
+    to do, and it gets the keyboard. title=None puts the plain title back."""
+    if not (pane := demo_pane(role)):
+        return
+    if title:
+        sh(["tmux", "set-option", "-p", "-t", pane, "@wants", "1"], check=False)
+        sh(["tmux", "select-pane", "-t", pane, "-T", title], check=False)
+        sh(["tmux", "select-pane", "-t", pane], check=False)
+    else:
+        sh(["tmux", "set-option", "-p", "-u", "-t", pane, "@wants"], check=False)
+        sh(["tmux", "select-pane", "-t", pane, "-T", PANE_TITLES[role]], check=False)
+
+
+@contextlib.contextmanager
+def waiting(ask, role, title):
+    """While the run waits for the presenter: a full-width bar, three rows tall, in the driver pane
+    saying what it wants (▶ WAITING FOR YOU, so it reads without colour too), and the pane that
+    wants it marked.
+    The bar goes once the wait is over, so a finished wait never looks like a live one."""
+    width = max(shutil.get_terminal_size().columns - 1, 24)
+    text = f"▶ WAITING FOR YOU:  {ask}"
+    rows = ["", *textwrap.wrap(text, width - 2, subsequent_indent="  ", break_on_hyphens=False), ""]
+    if sys.stdout.isatty():
+        print("\n" + "\n".join(f"{WANT} {row.ljust(width - 1)}{R}" for row in rows), flush=True)
+    else:
+        print(text, flush=True)
+    if Log.file:
+        Log.file.write(text + "\n")
+    said = Log.said
+    want_pane(role, title)
+    try:
+        yield
+    finally:
+        want_pane(role)
+        if sys.stdout.isatty() and Log.said == said:
+            sys.stdout.write("\033[F\033[2K" * (len(rows) + 1))
+            sys.stdout.flush()
 
 
 def trust_dialog_open():
@@ -1097,7 +1159,7 @@ def play(args):
         if args.auto:
             return 0
         try:
-            demo.key(f"{DIM}  r reset and play again · q quit{R}")
+            demo.key("press r to reset and play again  ·  q quit")
         except Quit:
             return 0
         reset_world(cfg)
@@ -1266,7 +1328,8 @@ def self_cmd(*args):
 
 
 def pane_env():
-    return ["-e", f"PATH={base_env()['PATH']}", "-e", f"WRIT_DEMO_HOME={HOME}"]
+    env = ["-e", f"PATH={base_env()['PATH']}", "-e", f"WRIT_DEMO_HOME={HOME}"]
+    return env + (["-e", "NO_COLOR=1"] if NO_COLOR else [])
 
 
 def run_options(args):
@@ -1291,13 +1354,14 @@ def start(args):
     ci = tm("split-window", "-v", "-t", trusted, "-l", "40%", "-P", "-F", "#{pane_id}")
     save_state(panes={"driver": driver, "trusted": trusted, "worker": worker, "ci": ci})
     for opt in (("remain-on-exit", "on"), ("mouse", "on"), ("pane-border-status", "top"),
-                ("pane-border-format", " #{pane_title} "), ("allow-set-title", "off")):
+                ("pane-border-format", f"#{{?@wants,#[{WANT_TMUX}] ▶ #{{pane_title}} #[default], #{{pane_title}} }}"),
+                ("allow-set-title", "off")):
         tm("set-option", "-t", SESSION, *opt)
     for pane, title, cmd in (
-            (trusted, "trusted agent: type here", self_cmd("trusted-agent", "--model", args.trusted_model)),
-            (worker, "worker", self_cmd("worker-view")),
-            (ci, "CI and pull requests", self_cmd("ci-view")),
-            (driver, "driver", self_cmd("run", *run_options(args)))):
+            (trusted, PANE_TITLES["trusted"], self_cmd("trusted-agent", "--model", args.trusted_model)),
+            (worker, PANE_TITLES["worker"], self_cmd("worker-view")),
+            (ci, PANE_TITLES["ci"], self_cmd("ci-view")),
+            (driver, PANE_TITLES["driver"], self_cmd("run", *run_options(args)))):
         tm("select-pane", "-t", pane, "-T", title)
         tm("respawn-pane", "-k", "-t", pane, *pane_env(), cmd)
     tm("select-pane", "-t", trusted)
