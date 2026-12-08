@@ -1,0 +1,20 @@
+# Builds writ and corpus on trunk, so the gate's pull request runs restore them warm.
+name: tools cache
+
+on:
+  push:
+    branches: [trunk]
+
+permissions:
+  contents: read
+
+jobs:
+  tools:
+    name: tools cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/actions
+      - uses: ./.github/actions/writ-tools

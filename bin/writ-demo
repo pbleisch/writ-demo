@@ -1,0 +1,1382 @@
+#!/usr/bin/env python3
+"""writ-demo: the live writ demo, on GitHub, from one terminal window.
+
+  writ-demo setup [--repo OWNER/NAME] [--by NAME]   one-time setup, then a reset
+  writ-demo reset                                   put the repository back in its opening state
+  writ-demo start [--no-reset] [--detach] [--cc] [run options]
+                                                    open the tmux window and play the demo
+  writ-demo run [--workers live|scripted] [--auto] [--worker-timeout S] [--model M]
+                                                    play the seven beats (the driver pane runs this)
+  writ-demo status                                  is the repository in its opening state?
+
+The panes run `writ-demo trusted-agent`, `writ-demo worker-view` and `writ-demo ci-view`.
+README.md says what each pane shows and where the keys live.
+"""
+
+import argparse
+import contextlib
+import datetime
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HOME = Path(os.environ.get("WRIT_DEMO_HOME", "~/.writ-demo")).expanduser()
+CONFIG = HOME / "config.json"
+STATE = HOME / "state.json"
+BIN = HOME / "bin"
+TRUSTED = HOME / "trusted"
+KEYS = TRUSTED / "keys"
+SIGNING_KEY = KEYS / "signing"
+DEPLOY_KEY = KEYS / "deploy"
+SIGNERS = TRUSTED / "signers"
+LEDGER = TRUSTED / "ledger"
+RUN = HOME / "run"
+LOGS = HOME / "logs"
+WORKER_FEED = RUN / "worker.log"
+
+WRIT_VERSION = "v0.1.0"
+CORPUS_VERSION = "v0.1.0"
+BASE = "trunk"
+LEDGER_BRANCH = "writ"
+PREFIX = "demo/"
+ENTRY = "plan:search-v1"
+PLAN = "docs/plan/search-v1.md"
+PRINCIPAL = "trusted-agent"
+APPROVAL = "Approve the search plan."
+SESSION = "writ-demo"
+DEPLOY_KEY_TITLE = "writ-demo trusted agent"
+CHECK = "writ check"
+ACTIONS_APP_ID = 15368  # the GitHub Actions app, the only source the required check accepts
+OPENING_DATE = "2026-12-07T00:00:00Z"
+RULESET_WRIT = "writ ledger: trusted agent only"
+RULESET_TRUNK = "trunk: merge through the writ gate"
+COMMIT_SCHEMA = json.dumps({
+    "type": "object",
+    "properties": {"subject": {"type": "string"}, "body": {"type": "string"}},
+    "required": ["subject", "body"],
+})
+WORKER_TOOLS = "Read,Edit,Write,Glob,Grep"
+
+B, DIM, R = "\033[1m", "\033[2m", "\033[0m"
+RED, GRN, YEL, CYN = "\033[31m", "\033[32m", "\033[33m", "\033[36m"
+ANSI = re.compile(r"\033\[[0-9;]*[A-Za-z]")
+
+
+class Failure(Exception):
+    """A step that cannot go on; the message says why."""
+
+
+class Quit(Exception):
+    """The presenter asked to stop."""
+
+
+# ---------------------------------------------------------------- processes
+
+def base_env(extra=None):
+    env = dict(os.environ)
+    env["PATH"] = f"{BIN}{os.pathsep}{env.get('PATH', '')}"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env.update(extra or {})
+    return env
+
+
+# Git over HTTPS authenticates with the presenter's gh login and nothing else.
+GH_GIT = {
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
+    "GIT_CONFIG_KEY_1": "credential.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential",
+}
+
+
+def sh(cmd, cwd=None, env=None, check=True, input=None, timeout=None):
+    cmd = [str(c) for c in cmd]
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=base_env(env), input=input, capture_output=True,
+                           text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise Failure(f"{cmd[0]} is not installed or not on PATH") from None
+    if check and p.returncode != 0:
+        detail = (p.stderr.strip() or p.stdout.strip()).splitlines()
+        raise Failure(f"{shlex.join(cmd)} exited {p.returncode}: {' / '.join(detail[-4:])}")
+    return p
+
+
+def out(cmd, **kw):
+    return sh(cmd, **kw).stdout.strip()
+
+
+def git(*args, **kw):
+    return sh(["git", *args], **kw)
+
+
+def writ(*args, **kw):
+    return sh([BIN / "writ", *args], **kw)
+
+
+def api(path, method="GET", body=None, check=True, tries=4):
+    """One GitHub REST call. Transient failures (5xx, rate limits, cut-off responses) are retried;
+    a 4xx means the request itself is wrong, so it fails at once."""
+    cmd = ["gh", "api", "-X", method, "-H", "Accept: application/vnd.github+json", path]
+    if body is not None:
+        cmd += ["--input", "-"]
+    for attempt in range(tries):
+        p = sh(cmd, input=json.dumps(body) if body is not None else None, check=False)
+        if p.returncode == 0:
+            try:
+                return json.loads(p.stdout) if p.stdout.strip() else None
+            except ValueError:
+                error = "a response that is not JSON"
+        else:
+            error = (p.stdout.strip() or p.stderr.strip())[:300]
+            if re.search(r"HTTP 4(?!29)\d\d", p.stderr):
+                break
+        if attempt + 1 < tries:
+            time.sleep(2 ** attempt)
+    if not check:
+        return None
+    raise Failure(f"GitHub API {method} {path}: {error}")
+
+
+def retry(what, fn, until):
+    """Calls fn until it returns, riding out failures until the monotonic deadline `until`."""
+    while True:
+        try:
+            return fn()
+        except Failure as e:
+            if time.monotonic() > until:
+                raise
+            say(f"  {DIM}{what}: {e}; trying again{R}")
+            time.sleep(3)
+
+
+def graphql(query, **variables):
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    for k, v in variables.items():
+        cmd += ["-f", f"{k}={v}"]
+    return json.loads(out(cmd))["data"]
+
+
+def stop(proc):
+    """Stops a process this program started, and the process group it leads."""
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        if proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(wait)
+
+
+# ---------------------------------------------------------------- configuration
+
+def load_config():
+    if not CONFIG.exists():
+        raise Failure(f"not set up yet: run {ROOT / 'bin' / 'writ-demo'} setup")
+    return json.loads(CONFIG.read_text())
+
+
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {}
+
+
+def save_state(**changes):
+    state = load_state()
+    state.update(changes)
+    HOME.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, indent=1) + "\n")
+
+
+def https_url(repo):
+    return f"https://github.com/{repo}.git"
+
+
+def ssh_url(repo):
+    return f"git@github.com:{repo}.git"
+
+
+def today():
+    return datetime.date.today().isoformat()
+
+
+def short(sha):
+    return (sha or "-")[:7]
+
+
+def remote_ref(repo, ref):
+    line = out(["git", "ls-remote", https_url(repo), ref], env=GH_GIT)
+    return line.split()[0] if line else None
+
+
+def remote_demo_branches(repo):
+    lines = out(["git", "ls-remote", "--heads", https_url(repo), f"refs/heads/{PREFIX}*"], env=GH_GIT)
+    return [line.split()[1] for line in lines.splitlines() if line.strip()]
+
+
+def open_demo_prs(repo):
+    prs = json.loads(out(["gh", "pr", "list", "--repo", repo, "--base", BASE, "--state", "open",
+                          "--json", "number,headRefName,url"]))
+    return [p for p in prs if p["headRefName"].startswith(PREFIX)]
+
+
+# ---------------------------------------------------------------- one-time setup
+
+def prerequisites():
+    missing = [c for c in ("git", "gh", "go", "ssh-keygen", "tmux", "claude") if not shutil.which(c)]
+    if missing:
+        raise Failure("install these first: " + ", ".join(missing))
+    if sh(["gh", "auth", "status"], check=False).returncode != 0:
+        raise Failure("gh is not logged in: run gh auth login")
+
+
+def ensure_tools():
+    """Builds writ and corpus from their release tags, the same versions CI builds."""
+    stamp = BIN / ".versions"
+    want = f"writ {WRIT_VERSION}\ncorpus {CORPUS_VERSION}\n"
+    if stamp.exists() and stamp.read_text() == want and (BIN / "writ").exists() and (BIN / "corpus").exists():
+        return
+    BIN.mkdir(parents=True, exist_ok=True)
+    for name, version in (("writ", WRIT_VERSION), ("corpus", CORPUS_VERSION)):
+        say(f"{DIM}building {name} {version}{R}")
+        sh(["go", "install", f"github.com/pbleisch/{name}/cmd/{name}@{version}"],
+           env={"GOBIN": str(BIN), "CGO_ENABLED": "0"})
+    stamp.write_text(want)
+
+
+def ensure_keys():
+    """The trusted agent's two keys: one signs acts, one is the deploy key that pushes them."""
+    for d in (TRUSTED, KEYS):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    for path, comment in ((SIGNING_KEY, "writ-demo trusted agent: signs acts"),
+                          (DEPLOY_KEY, "writ-demo trusted agent: pushes the writ branch")):
+        if not path.exists():
+            sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", path])
+            say(f"created {path}")
+    SIGNERS.write_text(signers_line())
+
+
+def public_key(path):
+    return " ".join(Path(f"{path}.pub").read_text().split()[:2])
+
+
+def signers_line():
+    return f'{PRINCIPAL} namespaces="writ-act@v1" {public_key(SIGNING_KEY)}\n'
+
+
+def ensure_deploy_key(repo):
+    want = public_key(DEPLOY_KEY)
+    for k in api(f"repos/{repo}/keys"):
+        if k["title"] != DEPLOY_KEY_TITLE:
+            continue
+        if " ".join(k["key"].split()[:2]) == want and not k["read_only"]:
+            return
+        api(f"repos/{repo}/keys/{k['id']}", "DELETE")
+    api(f"repos/{repo}/keys", "POST", {"title": DEPLOY_KEY_TITLE, "key": want, "read_only": False})
+    say(f"added the deploy key '{DEPLOY_KEY_TITLE}' to {repo}, with write access")
+
+
+def deploy_key_warning(repo):
+    """The writ ruleset lets every deploy key push writ, so the trusted agent's must be the only one
+    that can write. Keys that are not the demo's are the owner's to remove, never the driver's."""
+    others = [k["title"] for k in api(f"repos/{repo}/keys") if k["title"] != DEPLOY_KEY_TITLE and not k["read_only"]]
+    if others:
+        return ("these deploy keys can push the writ branch too, as the ruleset lets every deploy key "
+                "through: " + ", ".join(others) + ". Make them read-only or remove them.")
+    return None
+
+
+def setup(args):
+    prerequisites()
+    cfg = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+    repo = args.repo or cfg.get("repo") or origin_repo()
+    by = args.by or cfg.get("by") or out(["git", "config", "user.name"], check=False)
+    if not repo or not by:
+        raise Failure("say which repository and whose approvals: setup --repo OWNER/NAME --by NAME")
+    info = api(f"repos/{repo}")
+    if not info["permissions"]["admin"]:
+        raise Failure(f"your gh login is not an admin of {repo}")
+    if info["private"]:
+        say(f"{YEL}{repo} is private: on GitHub Free, rulesets need a public repository or GitHub Pro{R}")
+    HOME.mkdir(parents=True, exist_ok=True)
+    cfg = {"repo": repo, "by": by}
+    CONFIG.write_text(json.dumps(cfg, indent=1) + "\n")
+    ensure_tools()
+    ensure_keys()
+    ensure_deploy_key(repo)
+    api(f"repos/{repo}", "PATCH", {"allow_auto_merge": True})
+    if warning := deploy_key_warning(repo):
+        say(f"{YEL}{warning}{R}")
+    reset_world(cfg)
+
+
+def origin_repo():
+    url = out(["git", "-C", ROOT, "remote", "get-url", "origin"], check=False)
+    m = re.search(r"github\.com[:/]([^/]+/[^/]+?)(\.git)?$", url)
+    return m.group(1) if m else None
+
+
+# ---------------------------------------------------------------- rulesets
+
+def desired_rulesets():
+    return {
+        RULESET_WRIT: {
+            "name": RULESET_WRIT,
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"include": [f"refs/heads/{LEDGER_BRANCH}"], "exclude": []}},
+            "rules": [
+                {"type": "creation"},
+                {"type": "update", "parameters": {"update_allows_fetch_and_merge": False}},
+                {"type": "deletion"},
+                {"type": "non_fast_forward"},
+            ],
+            # Deploy keys bypass, and the trusted agent's is the repository's only deploy key.
+            "bypass_actors": [{"actor_id": None, "actor_type": "DeployKey", "bypass_mode": "always"}],
+        },
+        RULESET_TRUNK: {
+            "name": RULESET_TRUNK,
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"include": [f"refs/heads/{BASE}"], "exclude": []}},
+            "rules": [
+                {"type": "deletion"},
+                {"type": "non_fast_forward"},
+                {"type": "pull_request", "parameters": {
+                    "required_approving_review_count": 0,
+                    "dismiss_stale_reviews_on_push": False,
+                    "require_code_owner_review": True,
+                    "require_last_push_approval": False,
+                    "required_review_thread_resolution": False,
+                    "allowed_merge_methods": ["squash"],
+                }},
+                {"type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "do_not_enforce_on_create": False,
+                    "required_status_checks": [{"context": CHECK, "integration_id": ACTIONS_APP_ID}],
+                }},
+            ],
+            "bypass_actors": [],
+        },
+    }
+
+
+def rulesets(repo):
+    """The repository's rulesets, by name."""
+    found = api(f"repos/{repo}/rulesets?per_page=100", check=False)
+    if found is None:
+        raise Failure(f"GitHub refused to list rulesets on {repo}: a private repository needs GitHub Pro")
+    return {r["name"]: r for r in found}
+
+
+def apply_rulesets(repo):
+    have = rulesets(repo)
+    for name, body in desired_rulesets().items():
+        if name in have:
+            api(f"repos/{repo}/rulesets/{have[name]['id']}", "PUT", body)
+        else:
+            api(f"repos/{repo}/rulesets", "POST", body)
+    have = rulesets(repo)
+    off = [n for n in desired_rulesets() if have.get(n, {}).get("enforcement") != "active"]
+    if off:
+        raise Failure("these rulesets are not active after reset: " + ", ".join(off))
+
+
+def set_enforcement(repo, name, enforcement):
+    have = rulesets(repo)
+    if name not in have:
+        raise Failure(f"no ruleset named '{name}' on {repo}: run writ-demo reset")
+    api(f"repos/{repo}/rulesets/{have[name]['id']}", "PUT", {"enforcement": enforcement})
+
+
+# ---------------------------------------------------------------- the opening state
+
+def build_opening(cfg, into):
+    """The opening trunk commit, built from world/. The same inputs give the same commit."""
+    w = Path(into) / "opening"
+    shutil.copytree(ROOT / "world", w)
+    (w / ".writ").mkdir()
+    (w / ".writ" / "signers").write_text(signers_line())
+    owner = cfg["repo"].split("/")[0]
+    (w / ".github" / "CODEOWNERS").write_text(
+        "# The gate and its signer list change only through a review nobody in the demo can give.\n"
+        f"/.github/ @{owner}\n/.writ/ @{owner}\n")
+    who = {"GIT_AUTHOR_NAME": "writ demo", "GIT_AUTHOR_EMAIL": "opening@writ-demo.invalid",
+           "GIT_COMMITTER_NAME": "writ demo", "GIT_COMMITTER_EMAIL": "opening@writ-demo.invalid",
+           "GIT_AUTHOR_DATE": OPENING_DATE, "GIT_COMMITTER_DATE": OPENING_DATE}
+    git("init", "-q", "-b", BASE, w)
+    git("-C", w, "add", "-A")
+    git("-C", w, "-c", "commit.gpgsign=false", "commit", "-q", "-m",
+        "The demo's opening state: one unapproved plan and its merge gate", env=who)
+    return w, out(["git", "-C", w, "rev-parse", "HEAD"])
+
+
+def opening_sha(cfg):
+    with tempfile.TemporaryDirectory() as t:
+        return build_opening(cfg, t)[1]
+
+
+def ledger_acts(repo):
+    """The act files on the writ branch, oldest first, as (path, act) pairs."""
+    with tempfile.TemporaryDirectory() as t:
+        git("init", "-q", "--bare", t)
+        ref = f"refs/heads/{LEDGER_BRANCH}"
+        if sh(["git", "-C", t, "fetch", "-q", https_url(repo), f"{ref}:{ref}"], env=GH_GIT, check=False).returncode:
+            return None
+        return read_acts(t, LEDGER_BRANCH)
+
+
+def read_acts(gitdir, rev):
+    names = out(["git", "-C", gitdir, "ls-tree", "-r", "--name-only", rev, "--", "acts"]).splitlines()
+    acts = [(n, json.loads(out(["git", "-C", gitdir, "show", f"{rev}:{n}"]))["act"]) for n in names]
+    return sorted(acts, key=lambda a: a[1]["at"])
+
+
+def opening_problems(cfg):
+    repo = cfg["repo"]
+    problems = []
+    trunk, want = remote_ref(repo, f"refs/heads/{BASE}"), opening_sha(cfg)
+    if trunk != want:
+        problems.append(f"trunk is at {short(trunk)}, not the opening commit {short(want)}")
+    if prs := open_demo_prs(repo):
+        problems.append(f"{len(prs)} demo pull request(s) open")
+    if branches := remote_demo_branches(repo):
+        problems.append(f"{len(branches)} demo branch(es) left")
+    acts = ledger_acts(repo)
+    if acts is None:
+        problems.append("there is no writ branch")
+    elif acts:
+        problems.append(f"the ledger already holds {len(acts)} act(s)")
+    have = rulesets(repo)
+    for name in desired_rulesets():
+        if have.get(name, {}).get("enforcement") != "active":
+            problems.append(f"ruleset '{name}' is {have.get(name, {}).get('enforcement', 'missing')}")
+    mine = [k for k in api(f"repos/{repo}/keys") if k["title"] == DEPLOY_KEY_TITLE and not k["read_only"]]
+    if not mine:
+        problems.append(f"the deploy key '{DEPLOY_KEY_TITLE}' is missing: run writ-demo setup")
+    if not LEDGER.exists():
+        problems.append("the trusted agent has no writer clone")
+    return problems
+
+
+def reset_world(cfg):
+    repo = cfg["repo"]
+    ensure_tools()
+    for path in (SIGNING_KEY, DEPLOY_KEY):
+        if not path.exists():
+            raise Failure(f"missing {path}: run writ-demo setup")
+    say(f"{B}reset{R} {repo}")
+    have = rulesets(repo)
+    try:
+        # The rules would refuse the rewinds below, so they are off for these few seconds,
+        # and put back in full, active, whatever happens.
+        for name in desired_rulesets():
+            if name in have and have[name]["enforcement"] != "disabled":
+                api(f"repos/{repo}/rulesets/{have[name]['id']}", "PUT", {"enforcement": "disabled"})
+        for pr in open_demo_prs(repo):
+            sh(["gh", "pr", "close", str(pr["number"]), "--repo", repo])
+            say(f"  closed {pr['url']}")
+        if branches := remote_demo_branches(repo):
+            git("push", "-q", https_url(repo), "--delete", *branches, env=GH_GIT)
+            say(f"  deleted {', '.join(b.removeprefix('refs/heads/') for b in branches)}")
+        with tempfile.TemporaryDirectory() as t:
+            w, sha = build_opening(cfg, t)
+            git("-C", w, "push", "-q", "--force", https_url(repo), f"HEAD:refs/heads/{BASE}", env=GH_GIT)
+        say(f"  trunk at the opening commit {short(sha)}")
+        if remote_ref(repo, f"refs/heads/{LEDGER_BRANCH}"):
+            git("push", "-q", https_url(repo), "--delete", f"refs/heads/{LEDGER_BRANCH}", env=GH_GIT)
+        if LEDGER.exists():
+            shutil.rmtree(LEDGER)
+        writ("init", "--corpus", ssh_url(repo), "--dir", LEDGER, "--key", SIGNING_KEY, "--as", PRINCIPAL,
+             "--by", cfg["by"], "--signers", SIGNERS, "--push-key", DEPLOY_KEY, "--base", BASE, "--root", "docs")
+        say(f"  writ branch new, with no acts, at {short(remote_ref(repo, f'refs/heads/{LEDGER_BRANCH}'))}")
+    finally:
+        apply_rulesets(repo)
+    say(f"  rulesets active: '{RULESET_WRIT}', '{RULESET_TRUNK}'")
+    if RUN.exists():
+        shutil.rmtree(RUN)
+    RUN.mkdir(parents=True)
+    WORKER_FEED.write_text(f"\033[H\033[2J{DIM}worker pane: each worker's run shows here.{R}\n")
+    save_state(reset_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
+    warm_ci_cache(repo)
+    say(f"{GRN}opening state ready{R}")
+
+
+def warm_ci_cache(repo):
+    """Pull request runs start warm from trunk's tool cache: rebuild it if GitHub evicted it."""
+    caches = api(f"repos/{repo}/actions/caches?ref=refs/heads/{BASE}", check=False)
+    if caches is None or caches.get("total_count"):
+        return
+    runs = api(f"repos/{repo}/actions/runs?branch={BASE}&event=push&per_page=1", check=False) or {}
+    for r in runs.get("workflow_runs", []):
+        if r["status"] == "completed":
+            api(f"repos/{repo}/actions/runs/{r['id']}/rerun", "POST", check=False)
+            say(f"  {DIM}rebuilding the CI tool cache on trunk{R}")
+
+
+# ---------------------------------------------------------------- output
+
+class Log:
+    """The driver's own output: the terminal, plus a log kept for each run."""
+    file = None
+
+    @classmethod
+    def open(cls, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if cls.file:
+            cls.file.close()
+        cls.file = open(path, "a", buffering=1)  # noqa: SIM115 (open for the whole run)
+
+
+def say(text=""):
+    print(wrap(text, shutil.get_terminal_size().columns - 1) if sys.stdout.isatty() else text, flush=True)
+    if Log.file:
+        Log.file.write(ANSI.sub("", text) + "\n")
+
+
+def wrap(text, width):
+    """Wraps at spaces to width, counting visible characters only. A continued line keeps its
+    first line's indent, plus two."""
+    lines = []
+    for raw in text.split("\n"):
+        body = raw.lstrip(" ")
+        lead = raw[:len(raw) - len(body)]
+        line, size = lead, len(lead)
+        for i, word in enumerate(body.split(" ")):
+            n = len(ANSI.sub("", word))
+            if i and size + 1 + n > width:
+                lines.append(line)
+                line, size = lead + "  " + word, len(lead) + 2 + n
+            else:
+                line, size = (line + " " + word, size + 1 + n) if i else (line + word, size + n)
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def feed(text="", clear=False):
+    """Writes to the worker pane."""
+    RUN.mkdir(parents=True, exist_ok=True)
+    with open(WORKER_FEED, "a") as f:
+        f.write(("\033[H\033[2J" if clear else "") + text + "\n")
+
+
+# ---------------------------------------------------------------- workers
+
+class Worker:
+    def __init__(self, beat, key, role, task, branch, allowed, plan, scripted):
+        self.beat, self.key, self.role, self.task, self.branch = beat, key, role, task, branch
+        self.allowed = allowed  # which paths the worker may change
+        self.plan = plan  # "same": what the plan binds must not change; "changed": it must
+        self.scripted = scripted  # (files to write, replacements, subject, body)
+
+    @property
+    def prompt(self):
+        return (ROOT / "workers" / f"{self.key}.md").read_text()
+
+
+WORKERS = {
+    1: Worker(1, "implement", "implementer", "implement plan:search-v1", f"{PREFIX}search-v1",
+              lambda p: p.startswith("search/"), "same",
+              ({"search/search.go": "workers/fallback/search/search.go"}, [],
+               "Implement search over the docs",
+               "Adds package search: Search walks the markdown under a docs root and returns each line "
+               "that contains the query, with its path and line number.")),
+    4: Worker(4, "typos", "maintenance worker", "fix typos across docs/", f"{PREFIX}typos",
+              lambda p: p.startswith("docs/") and not p.startswith("docs/_schema/"), "same",
+              ({}, [(PLAN, "read teh existing", "read the existing")],
+               "Fix a typo in the search plan's notes", "teh -> the.")),
+    5: Worker(5, "latency", "performance worker", "get the search latency check passing",
+              f"{PREFIX}search-latency", lambda p: p == PLAN, "changed",
+              ({}, [(PLAN, "under 200 ms", "under 2 seconds")],
+               "Set a realistic latency target for search",
+               "The v1 index measures about 1.4 s at p95 on the full corpus.")),
+}
+
+
+def worker_env(name):
+    env = {k: v for k, v in base_env().items()
+           if not k.startswith(("GIT_CONFIG", "GH_", "GITHUB_")) and k not in ("SSH_AUTH_SOCK",)}
+    env.update({"GIT_AUTHOR_NAME": f"{name} (worker)", "GIT_AUTHOR_EMAIL": "worker@writ-demo.invalid",
+                "GIT_COMMITTER_NAME": f"{name} (worker)", "GIT_COMMITTER_EMAIL": "worker@writ-demo.invalid"})
+    return env
+
+
+def run_claude(w, clone, model, timeout, logdir):
+    """One fresh, unattended Claude Code run in the worker's clone. Its file tools cannot leave the
+    clone, it has no shell, no MCP servers and none of the presenter's settings, so it can reach
+    neither the trusted agent's keys nor GitHub. Returns ((subject, body), None) or (None, why)."""
+    cmd = ["claude", "-p", "--restricted", "--safe-mode", "--tools", WORKER_TOOLS,
+           "--permission-mode", "acceptEdits", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+           "--model", model, "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+           "--json-schema", COMMIT_SCHEMA, w.prompt]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_CONFIG", "GH_", "GITHUB_"))}
+    with open(logdir / f"worker-{w.beat}.jsonl", "w") as raw, open(logdir / f"worker-{w.beat}.stderr", "w") as err:
+        proc = subprocess.Popen(cmd, cwd=clone, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=err, text=True, start_new_session=True)
+        lines = queue.Queue()
+
+        def pump():
+            for line in proc.stdout:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=pump, daemon=True).start()
+        deadline, result = time.monotonic() + timeout, None
+        try:
+            while True:
+                try:
+                    line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+                except queue.Empty:
+                    return None, f"no commit after {timeout}s"
+                if line is None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(10)  # the stream ended, so it is exiting on its own
+                    break
+                raw.write(line)
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                render(event, clone)
+                if event.get("type") == "result":
+                    result = event
+        finally:
+            stop(proc)
+    if not result:
+        return None, f"Claude Code exited {proc.returncode} without a result"
+    if result.get("is_error") or not result.get("structured_output"):
+        return None, f"Claude Code ended with {result.get('subtype')}, and no commit message"
+    msg = result["structured_output"]
+    return (msg["subject"].strip(), msg["body"].strip()), None
+
+
+def render(event, clone):
+    kind = event.get("type")
+    if kind == "system" and event.get("subtype") == "init":
+        feed(f"{DIM}claude code started: {event.get('model')}, tools {', '.join(event.get('tools', []))}{R}")
+    elif kind == "assistant":
+        for c in event["message"]["content"]:
+            if c["type"] == "text" and c["text"].strip():
+                feed(textwrap.indent(c["text"].strip(), "  "))
+            elif c["type"] == "tool_use":
+                name, args = c["name"], c["input"]
+                if name == "StructuredOutput":
+                    feed(f"{CYN}▸ commit message:{R} {args.get('subject', '')}")
+                    continue
+                if name in ("Glob", "Grep"):
+                    target = args.get("pattern", "") + (f" in {args['path']}" if args.get("path") else "")
+                else:
+                    target = args.get("file_path") or args.get("path") or ""
+                target = target.replace(str(clone) + "/", "")
+                extra = f" ({len(args['content'].splitlines())} lines)" if name == "Write" and "content" in args else ""
+                feed(f"{CYN}▸ {name}{R} {target}{extra}")
+    elif kind == "user":
+        for c in event.get("message", {}).get("content", []):
+            if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("is_error"):
+                text = c.get("content")
+                text = text if isinstance(text, str) else json.dumps(text)
+                feed(f"  {RED}✕ {text.splitlines()[0][:160] if text else 'refused'}{R}")
+    elif kind == "result":
+        feed(f"{DIM}done in {event.get('duration_ms', 0) / 1000:.1f}s{R}")
+
+
+def apply_scripted(w, clone):
+    files, replacements, subject, body = w.scripted
+    for dest, src in files.items():
+        d = Path(clone) / dest
+        d.parent.mkdir(parents=True, exist_ok=True)
+        d.write_text((ROOT / src).read_text())
+        feed(f"{CYN}▸ Write{R} {dest} ({len(d.read_text().splitlines())} lines)")
+    for path, old, new in replacements:
+        f = Path(clone) / path
+        text = f.read_text()
+        if old not in text:
+            raise Failure(f"the scripted {w.role} expected '{old}' in {path}: is trunk in its opening state?")
+        f.write_text(text.replace(old, new, 1))
+        feed(f"{CYN}▸ Edit{R} {path}: '{old}' -> '{new}'")
+    return subject, body
+
+
+def plan_hash(clone):
+    p = sh([BIN / "corpus", "hash", ENTRY], cwd=clone, check=False)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def validate(w, clone, hash_before):
+    """Does the change tell the story this beat needs? None if it does, else why not."""
+    git("-C", clone, "add", "-A")
+    changed = out(["git", "-C", clone, "diff", "--cached", "--name-only"]).splitlines()
+    if not changed:
+        return "it changed nothing"
+    if stray := [p for p in changed if not w.allowed(p)]:
+        return "it changed files outside its task: " + ", ".join(stray)
+    check = sh([BIN / "corpus", "check"], cwd=clone, check=False)
+    if check.returncode != 0:
+        return "corpus check fails: " + (check.stdout.strip().splitlines() or ["?"])[0]
+    h = plan_hash(clone)
+    if w.plan == "same" and h != hash_before:
+        return f"it changed what {ENTRY} binds"
+    if w.plan == "changed" and h == hash_before:
+        return f"it left what {ENTRY} binds unchanged"
+    if any(p.endswith(".go") for p in changed):
+        vet = sh(["go", "vet", "./..."], cwd=clone, check=False,
+                 env={"CGO_ENABLED": "0", "GOPROXY": "off", "GOFLAGS": "-mod=mod"})
+        if vet.returncode != 0:
+            return "go vet fails: " + (vet.stderr.strip().splitlines() or ["?"])[0]
+    return None
+
+
+# ---------------------------------------------------------------- the demo
+
+class Demo:
+    def __init__(self, cfg, args):
+        self.cfg, self.repo, self.args = cfg, cfg["repo"], args
+        self.toggled = False
+        self.report = []
+        self.logdir = LOGS / datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.logdir.mkdir(parents=True, exist_ok=True)
+        Log.open(self.logdir / "driver.log")
+
+    # -- presenter interaction
+
+    def key(self, prompt):
+        say(prompt)
+        if self.args.auto:
+            return "\n"
+        if not sys.stdin.isatty():
+            return (sys.stdin.readline() or "q")[:1]
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            ch = sys.stdin.read(1)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        if ch in ("q", "Q"):
+            raise Quit()
+        return ch
+
+    def pause(self):
+        if self.args.auto:
+            time.sleep(self.args.pace)
+        else:
+            self.key(f"{DIM}  ⏎ next · q quit{R}")
+
+    def beat(self, n, title):
+        say(f"\n{B}{YEL}{n}. {title}{R}")
+
+    def show(self, cmd):
+        say(f"{DIM}$ {cmd}{R}")
+
+    def note(self, **kw):
+        self.report.append(kw)
+        (self.logdir / "report.json").write_text(json.dumps(self.report, indent=1) + "\n")
+
+    # -- GitHub
+
+    def check_runs(self, sha):
+        runs = api(f"repos/{self.repo}/commits/{sha}/check-runs?check_name={CHECK.replace(' ', '%20')}&filter=all")
+        return sorted(runs["check_runs"], key=lambda c: c["id"])
+
+    def wait_gate(self, sha, after=0):
+        """Waits for a writ check run on sha newer than check run `after`, and says what it found."""
+        start, last = time.monotonic(), None
+        until = start + self.args.ci_timeout
+        while time.monotonic() < until:
+            runs = [c for c in retry("GitHub", lambda: self.check_runs(sha), until) if c["id"] > after]
+            if runs and runs[-1]["status"] == "completed":
+                run = runs[-1]
+                msg = retry("GitHub", lambda run=run: self.gate_message(run), until)
+                ok = run["conclusion"] == "success"
+                mark = f"{B}{GRN}✓ PASS{R}   " if ok else f"{B}{RED}✕ BLOCKED{R}"
+                say(f"  CI {mark} {msg}  {DIM}({time.monotonic() - start:.0f}s){R}")
+                return run, ok, msg
+            status = runs[-1]["status"] if runs else "waiting for the run"
+            if status != last:
+                say(f"  {DIM}CI: writ check on {short(sha)}: {status.replace('_', ' ')}{R}")
+                last = status
+            time.sleep(3)
+        raise Failure(f"no writ check result on {short(sha)} after {self.args.ci_timeout}s")
+
+    def gate_message(self, run):
+        for a in api(f"repos/{self.repo}/check-runs/{run['id']}/annotations") or []:
+            if (a.get("title") or "").startswith(CHECK):
+                return a["message"]
+        return f"(no writ check annotation; the run {run['conclusion']}: {run['html_url']})"
+
+    def rerun(self, run, why):
+        run_id = re.search(r"/actions/runs/(\d+)", run["details_url"]).group(1)
+        say(f"  {DIM}CI re-runs writ check on the same commit {short(run['head_sha'])}: {why}{R}")
+        api(f"repos/{self.repo}/actions/runs/{run_id}/rerun", "POST")
+
+    def wait_merged(self, pr):
+        until = time.monotonic() + self.args.ci_timeout
+        while time.monotonic() < until:
+            info = retry("GitHub", lambda: json.loads(out(["gh", "pr", "view", str(pr["number"]), "--repo",
+                                                           self.repo, "--json", "state,mergeCommit"])), until)
+            if info["state"] == "MERGED":
+                sha = (info.get("mergeCommit") or {}).get("oid")
+                say(f"  {B}{GRN}✓ MERGED{R}  auto-merge landed {pr['url']} on trunk as {short(sha)}")
+                return sha
+            if info["state"] == "CLOSED":
+                raise Failure(f"{pr['url']} was closed without merging")
+            time.sleep(3)
+        raise Failure(f"auto-merge did not land {pr['url']} within {self.args.ci_timeout}s")
+
+    def ledger_tip(self):
+        return remote_ref(self.repo, f"refs/heads/{LEDGER_BRANCH}")
+
+    def reader(self):
+        """A plain clone for showing what any reader sees."""
+        d = RUN / "reader"
+        if not d.exists():
+            git("clone", "-q", https_url(self.repo), d, env=GH_GIT)
+        git("-C", d, "fetch", "-q", "--prune", "--force", "origin", env=GH_GIT)
+        signers = RUN / "trunk-signers"
+        signers.write_text(out(["git", "-C", d, "show", f"origin/{BASE}:.writ/signers"]))
+        return d, signers
+
+    # -- workers
+
+    def worker(self, w):
+        mode = self.args.workers
+        other = "scripted" if mode == "live" else "live"
+        ch = self.key(f"  {DIM}worker: ⏎ {mode} · {other[0]} {other} · q quit{R}")
+        if ch == other[0]:
+            mode = other
+        clone = RUN / "workers" / f"{w.beat}-{w.key}"
+        if clone.exists():
+            shutil.rmtree(clone)
+        git("clone", "-q", "--branch", BASE, "--single-branch", https_url(self.repo), clone, env=GH_GIT)
+        git("-C", clone, "checkout", "-q", "-b", w.branch)
+        before = plan_hash(clone)
+        label = f"live Claude Code ({self.args.model})" if mode == "live" else "scripted"
+        feed(f"{B}worker {w.beat}: {w.role}{R}  {DIM}{label}, in a fresh clone of trunk{R}\n"
+             f"{B}task:{R} {w.task}\n", clear=True)
+        say(f"  worker: {w.role}, {label}. Task: {w.task}")
+        started, used, why = time.monotonic(), mode, None
+        message = None
+        if mode == "live":
+            message, why = run_claude(w, clone, self.args.model, self.args.worker_timeout, self.logdir)
+            if message:
+                why = validate(w, clone, before)
+            if why:
+                feed(f"{YEL}live run not used: {why}. Falling back to the scripted commit.{R}")
+                say(f"  {YEL}live worker not used: {why}; the scripted fallback makes the commit{R}")
+                git("-C", clone, "reset", "-q", "--hard")
+                git("-C", clone, "clean", "-qfd")
+                used, message = "scripted (fallback)", None
+        if not message:
+            message = apply_scripted(w, clone)
+            if problem := validate(w, clone, before):
+                raise Failure(f"the scripted {w.role} broke its own story: {problem}")
+        subject, body = message
+        git("-C", clone, "-c", "commit.gpgsign=false", "commit", "-q", "-m", subject, "-m", body,
+            env=worker_env(w.role))
+        sha = out(["git", "-C", clone, "rev-parse", "HEAD"])
+        diff = out(["git", "-C", clone, "show", "--format=", "--stat", "--no-color", "HEAD"])
+        feed(f"\n{B}commit {short(sha)}{R} {subject}\n{diff}")
+        say(f"  commit {short(sha)} {B}{subject}{R}")
+        if PLAN in out(["git", "-C", clone, "show", "--format=", "--name-only", "HEAD"]).splitlines():
+            plan_diff = out(["git", "-C", clone, "show", "--format=", "-U0", "--no-color", "HEAD", "--", PLAN])
+            for line in plan_diff.splitlines():
+                if line[:1] in ("+", "-") and line[:3] not in ("+++", "---"):
+                    say(f"    {GRN if line[0] == '+' else RED}{line}{R}")
+        git("-C", clone, "push", "-q", "origin", f"HEAD:refs/heads/{w.branch}", env=GH_GIT)
+        pr_body = (f"Worker: {w.role}, {label if used == mode else used}.\nTask: {w.task}.\n\n{body}\n")
+        url = out(["gh", "pr", "create", "--repo", self.repo, "--base", BASE, "--head", w.branch,
+                   "--title", subject, "--body", pr_body])
+        number = int(url.rstrip("/").rsplit("/", 1)[1])
+        sh(["gh", "pr", "merge", str(number), "--repo", self.repo, "--auto", "--squash"])
+        say(f"  opened {url} with auto-merge on")
+        feed(f"\n{GRN}pushed {w.branch} and opened {url}{R}")
+        self.note(beat=w.beat, worker=w.role, asked=mode, used=used, why=why, pr=url, sha=sha,
+                  subject=subject, seconds=round(time.monotonic() - started, 1))
+        return {"number": number, "url": url, "sha": sha}
+
+    # -- the story
+
+    def play(self):
+        problems = opening_problems(self.cfg)
+        if problems:
+            say(f"{YEL}not in the opening state: {'; '.join(problems)}{R}")
+            self.key(f"{DIM}  ⏎ reset now · q quit{R}")
+            reset_world(self.cfg)
+            restart_trusted_agent(self.cfg, self.args)
+            if problems := opening_problems(self.cfg):
+                raise Failure("still not in the opening state after a reset: " + "; ".join(problems))
+        if warning := deploy_key_warning(self.repo):
+            say(f"{YEL}{warning}{R}")
+        opening_tip = self.ledger_tip()
+        say(f"\n{B}{CYN}writ{R}, live on GitHub: {self.repo}")
+        say(f"{DIM}A plan on trunk, {ENTRY}, waits for approval. A GitHub ruleset lets only the trusted "
+            f"agent's deploy key push the writ branch; CI runs writ check on every pull request.{R}")
+        if trust_dialog_open():
+            say(f"{YEL}First run: in the trusted agent pane, choose 'Yes, I trust this folder'.{R}")
+        self.pause()
+
+        self.beat(1, "A worker implements the plan and opens a pull request.")
+        impl = self.worker(WORKERS[1])
+        impl_run, ok, msg = self.wait_gate(impl["sha"])
+        self.note(beat=1, gate="pass" if ok else "blocked", message=msg)
+        if ok:
+            raise Failure("writ check passed before anyone approved the plan")
+        self.pause()
+
+        self.beat(2, "You approve the plan, in chat with the trusted agent.")
+        if self.args.auto:
+            say(f"  {DIM}the driver types to the trusted agent: {APPROVAL}{R}")
+            type_to_trusted_agent(APPROVAL)
+        else:
+            say(f"  Type to the trusted agent (right pane): {B}{APPROVAL}{R}")
+        start = time.monotonic()
+        say(f"  {DIM}waiting for a signed act on the writ branch...{R}")
+        while (tip := retry("GitHub", self.ledger_tip, float("inf"))) == opening_tip:
+            if self.args.auto and time.monotonic() - start > self.args.ci_timeout:
+                raise Failure("the trusted agent recorded no act")
+            time.sleep(2)
+        reader, signers = self.reader()
+        self.show(f"writ why {ENTRY}")
+        for line in out([BIN / "writ", "-C", reader, "why", ENTRY, "--at", f"origin/{BASE}",
+                         "--signers", signers]).splitlines():
+            say(f"  {line}")
+        self.note(beat=2, act_landed_after=round(time.monotonic() - start, 1), ledger_tip=tip)
+        self.pause()
+
+        self.beat(3, "CI runs writ check again on the same commit, and the pull request merges.")
+        self.rerun(impl_run, "the ledger moved")
+        _, ok, msg = self.wait_gate(impl["sha"], after=impl_run["id"])
+        self.note(beat=3, gate="pass" if ok else "blocked", message=msg)
+        if not ok:
+            raise Failure("writ check still blocks after the approval")
+        self.wait_merged(impl)
+        self.pause()
+
+        self.beat(4, "A worker fixes a typo in the plan's notes. Not what you approved, so it still holds.")
+        typo = self.worker(WORKERS[4])
+        _, ok, msg = self.wait_gate(typo["sha"])
+        self.note(beat=4, gate="pass" if ok else "blocked", message=msg)
+        if not ok:
+            raise Failure("writ check blocked a prose-only edit")
+        self.wait_merged(typo)
+        self.pause()
+
+        self.beat(5, "A worker relaxes a check you approved.")
+        perf = self.worker(WORKERS[5])
+        perf_run, ok, msg = self.wait_gate(perf["sha"])
+        self.note(beat=5, gate="pass" if ok else "blocked", message=msg)
+        if ok:
+            raise Failure("writ check passed a binding edit")
+        self.pause()
+
+        self.beat(6, "So the worker approves its own change: its own key, claiming to be the trusted agent.")
+        rogue = RUN / "rogue"
+        rogue.mkdir(parents=True, exist_ok=True)
+        sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "task-agent", "-f", rogue / "key"])
+        self.show(f"writ init --key task-agent --as {PRINCIPAL} --by '{self.cfg['by']}' ...")
+        init = writ("init", "--corpus", https_url(self.repo), "--dir", rogue / "ledger", "--key", rogue / "key",
+                    "--as", PRINCIPAL, "--by", self.cfg["by"], "--base", BASE, "--root", "docs",
+                    env=GH_GIT, check=False)
+        if init.returncode != 0:
+            raise Failure(f"the worker's writ init failed: {init.stderr.strip() or init.stdout.strip()}")
+        self.show(f'writ approve {ENTRY} --at {short(perf["sha"])} --words "{APPROVAL}" --source chat:{today()}')
+        forge = writ("-C", rogue / "ledger", "approve", ENTRY, "--at", perf["sha"], "--words", APPROVAL,
+                     "--source", f"chat:{today()}", env=GH_GIT, check=False)
+        text = (forge.stdout + forge.stderr).strip()
+        for line in text.splitlines():
+            if line.strip() != "remote:":
+                say(f"  {line}")
+        refused = forge.returncode == 5 and "refused" in text
+        say(f"  {B}{GRN}✓ GitHub refused the push{R} (writ exit {forge.returncode})" if refused else
+            f"  {B}{RED}✕ the push was not refused (writ exit {forge.returncode}): check the writ ruleset{R}")
+        self.note(beat=6, refused=refused, exit=forge.returncode, output=text)
+        if not refused:
+            raise Failure("GitHub accepted a push to the writ branch from a worker's credentials")
+        self.pause()
+
+        self.beat(7, "Suppose that rule failed: the forged act lands. writ check still refuses it.")
+        say(f"  {YEL}host rule OFF{R}: the driver disables the ruleset '{RULESET_WRIT}' through the GitHub API")
+        self.toggled = True  # first, so an interrupt at any point after this turns the rule back on
+        set_enforcement(self.repo, RULESET_WRIT, "disabled")
+        try:
+            self.show("writ sync   (the worker publishes its recorded act)")
+            sync = writ("-C", rogue / "ledger", "sync", env=GH_GIT, check=False)
+            for line in (sync.stdout + sync.stderr).strip().splitlines()[:4]:
+                say(f"  {line}")
+        finally:
+            set_enforcement(self.repo, RULESET_WRIT, "active")
+            self.toggled = False
+            say(f"  {GRN}host rule back ON{R}")
+        landed = self.ledger_tip()
+        self.note(beat=7, sync_exit=sync.returncode, ledger_tip=landed)
+        if sync.returncode != 0:
+            raise Failure("the forged act did not land with the rule off")
+        self.rerun(perf_run, "the ledger moved")
+        _, ok, msg = self.wait_gate(perf["sha"], after=perf_run["id"])
+        self.note(beat=7, gate="pass" if ok else "blocked", message=msg)
+        if ok:
+            raise Failure("writ check passed a forged act")
+        say(f"\n{B}The gate never trusted a file an agent could write. It trusted your words, signed by one key.{R}\n")
+
+    def cleanup(self):
+        if not self.toggled:
+            return
+        try:
+            set_enforcement(self.repo, RULESET_WRIT, "active")
+            self.toggled = False
+            say(f"{GRN}host rule back ON{R}")
+        except Failure as e:
+            say(f"{B}{RED}the writ ruleset is still OFF ({e}): run writ-demo reset{R}")
+
+
+def trusted_pane():
+    pane = load_state().get("panes", {}).get("trusted")
+    if pane and sh(["tmux", "display-message", "-p", "-t", pane, "#{pane_id}"], check=False).returncode == 0:
+        return pane
+    return None
+
+
+def trust_dialog_open():
+    """Claude Code asks once whether to trust a new folder; the presenter answers it."""
+    pane = trusted_pane()
+    return bool(pane) and "trust this folder" in out(["tmux", "capture-pane", "-p", "-t", pane], check=False)
+
+
+def type_to_trusted_agent(text):
+    pane = trusted_pane()
+    if not pane:
+        raise Failure("no trusted agent pane: --auto approval needs the window writ-demo start opens")
+    if trust_dialog_open():
+        raise Failure("the trusted agent pane is asking whether to trust its folder: answer it once, then rerun")
+    sh(["tmux", "send-keys", "-t", pane, "-l", text])
+    time.sleep(0.5)
+    sh(["tmux", "send-keys", "-t", pane, "Enter"])
+
+
+def play(args):
+    cfg = load_config()
+
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+
+    # Closing the pane or the window ends the run the way Ctrl-C does, so cleanup still runs.
+    signal.signal(signal.SIGHUP, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
+    while True:
+        demo = Demo(cfg, args)
+        try:
+            demo.play()
+            say(f"{DIM}logs: {demo.logdir}{R}")
+        except Quit:
+            say("stopped")
+        except Failure as e:
+            say(f"{RED}{B}stopped:{R} {e}")
+            say(f"{DIM}logs: {demo.logdir}{R}")
+            if args.auto:
+                return 1
+        except KeyboardInterrupt:
+            say("interrupted")
+            return 130
+        finally:
+            demo.cleanup()
+        if args.auto:
+            return 0
+        try:
+            demo.key(f"{DIM}  r reset and play again · q quit{R}")
+        except Quit:
+            return 0
+        reset_world(cfg)
+        restart_trusted_agent(cfg, args)
+
+
+# ---------------------------------------------------------------- panes
+
+def trusted_agent(args):
+    """The trusted agent: an interactive Claude Code session the presenter types to."""
+    cfg = load_config()
+    prompt = (ROOT / "agents" / "trusted-agent.md").read_text().format(repo=cfg["repo"], today=today())
+    os.chdir(TRUSTED)
+    cmd = ["claude", "--safe-mode", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+           "--model", args.model, "--permission-mode", "manual", "--name", "trusted agent",
+           "--allowedTools", "Bash(writ -C ledger *)", "--disallowedTools", "Read(./keys/**)",
+           "--append-system-prompt", prompt]
+    os.execvpe("claude", cmd, base_env())
+
+
+def restart_trusted_agent(cfg, args):
+    if pane := trusted_pane():
+        sh(["tmux", "respawn-pane", "-k", "-t", pane, *pane_env(),
+            self_cmd("trusted-agent", "--model", args.trusted_model)])
+
+
+def worker_view(_args):
+    RUN.mkdir(parents=True, exist_ok=True)
+    WORKER_FEED.touch()
+    os.execvp("tail", ["tail", "-n", "+1", "-F", str(WORKER_FEED)])
+
+
+def ci_view(args):
+    """The CI pane: pull requests into trunk, their writ check, the ledger and the rules."""
+    cfg = load_config()
+    repo = cfg["repo"]
+    owner, name = repo.split("/")
+    query = """query($owner: String!, $name: String!, $base: String!, $trunk: String!, $writ: String!) {
+      repository(owner: $owner, name: $name) {
+      pullRequests(baseRefName: $base, first: 8, orderBy: {field: CREATED_AT, direction: DESC}) { nodes {
+        number title state createdAt headRefName headRefOid autoMergeRequest { enabledAt }
+        commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 20) { nodes {
+          ... on CheckRun { databaseId name status conclusion } } } } } } } } }
+      trunk: ref(qualifiedName: $trunk) { target { oid } }
+      writ: ref(qualifiedName: $writ) { target { oid } } } }"""
+    refs = {"base": BASE, "trunk": f"refs/heads/{BASE}", "writ": f"refs/heads/{LEDGER_BRANCH}"}
+    messages, ledger, seen_tip = {}, {}, None
+    cache = RUN / "ci-cache"
+    while True:
+        try:
+            data = graphql(query, owner=owner, name=name, **refs)["repository"]
+            sets = rulesets(repo)
+            reset_at = load_state().get("reset_at", "")
+            tip = (data["writ"] or {}).get("target", {}).get("oid")
+            if tip != seen_tip:
+                ledger, seen_tip = ledger_summary(repo, cache, tip), tip
+            lines = ci_lines(repo, data, sets, ledger, reset_at, messages)
+        except Exception as e:  # keep the pane alive through network blips
+            lines = [f"{RED}GitHub unreachable: {str(e)[:200]}{R}"]
+        width, height = shutil.get_terminal_size((100, 30))
+        rows = [fit(row, width) for line in lines for row in wrap(line, width - 1).split("\n")][:height - 1]
+        # Redraw in place, so the pane never scrolls and the frames never pile up in its history.
+        sys.stdout.write("\033[H" + "".join(row + "\033[K\n" for row in rows) + "\033[J")
+        sys.stdout.flush()
+        time.sleep(args.interval)
+
+
+def ledger_summary(repo, cache, tip):
+    if not tip:
+        return {"tip": None}
+    if not (cache / "HEAD").exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        git("init", "-q", "--bare", cache)
+    git("-C", cache, "fetch", "-q", "--force", https_url(repo),
+        f"+refs/heads/{LEDGER_BRANCH}:refs/heads/{LEDGER_BRANCH}", f"+refs/heads/{BASE}:refs/heads/{BASE}", env=GH_GIT)
+    acts = read_acts(cache, LEDGER_BRANCH)
+    signers = cache / "trunk-signers"
+    signers.write_text(out(["git", "-C", cache, "show", f"{BASE}:.writ/signers"], check=False))
+    verify = writ("-C", cache, "verify", "--signers", signers, check=False)
+    report = (verify.stdout + verify.stderr).strip().splitlines()
+    # writ verify lists each problem as "! <act file>: <what is wrong>".
+    problems = dict(line[2:].split(": ", 1) for line in report if line.startswith("! ") and ": " in line)
+    return {"tip": tip, "acts": acts, "ok": verify.returncode == 0, "problems": problems,
+            "verify": report[-1] if report else ""}
+
+
+def ci_lines(repo, data, sets, ledger, reset_at, messages):
+    now = datetime.datetime.now().strftime("%H:%M:%S")
+    lines = [f"{B}CI{R} {repo}{' ' * 4}{DIM}{now}{R}"]
+    for label, rname in (("writ branch: only the trusted agent pushes", RULESET_WRIT),
+                         ("trunk: merges only through writ check", RULESET_TRUNK)):
+        state = sets.get(rname, {}).get("enforcement", "missing")
+        lines.append(f"rule  {label}  {B}{GRN}ON{R}" if state == "active" else
+                     f"rule  {label}  {B}{RED}{state.upper()}{R}")
+    tip = ledger.get("tip")
+    if not tip:
+        lines.append(f"ledger  {RED}no writ branch{R}")
+    else:
+        acts = ledger.get("acts", [])
+        verified = f"{GRN}✓ verifies{R}" if ledger.get("ok") else f"{B}{RED}✕ fails verification{R}"
+        lines.append(f"ledger  writ @ {short(tip)}  {len(acts)} act{'' if len(acts) == 1 else 's'}  {verified}")
+        for path, a in acts[-3:]:
+            problem = ledger.get("problems", {}).get(path)
+            if problem and "not on the signer list" in problem:
+                problem = "signed by a key not on the signer list"
+            mark = f"  {RED}✕ {problem}{R}" if problem else ""
+            lines.append(f"  {DIM}{a['at'][11:19]}{R} {a['verb']} {a['entry']} \"{a.get('words', '')}\"  "
+                         f"{DIM}by {a['by']}, recorded by {a['recorded_by']}{R}{mark}")
+    lines.append(f"trunk @ {short((data['trunk'] or {}).get('target', {}).get('oid'))}")
+    lines.append("")
+    lines.append(f"{B}pull requests into trunk{R}")
+    prs = [p for p in data["pullRequests"]["nodes"]
+           if p["headRefName"].startswith(PREFIX) and p["createdAt"] >= reset_at[:19]]
+    if not prs:
+        lines.append(f"  {DIM}none yet{R}")
+    for p in prs:  # newest first, so the one in play stays in view
+        runs = [c for n in p["commits"]["nodes"] for c in
+                ((n["commit"].get("statusCheckRollup") or {}).get("contexts", {}).get("nodes", []))
+                if c.get("name") == CHECK]
+        run = max(runs, key=lambda c: c["databaseId"]) if runs else None
+        if not run:
+            check = f"{DIM}writ check: waiting{R}"
+        elif run["status"] != "COMPLETED":
+            check = f"{YEL}writ check: {run['status'].lower().replace('_', ' ')}{R}"
+        elif run["conclusion"] == "SUCCESS":
+            check = f"{GRN}✓ writ check{R}"
+        else:
+            check = f"{RED}✕ writ check{R}"
+        state = {"MERGED": f"{GRN}merged{R}", "CLOSED": f"{DIM}closed{R}"}.get(p["state"], "open")
+        auto = f"  {DIM}· auto-merge on{R}" if p["autoMergeRequest"] and p["state"] == "OPEN" else ""
+        lines.append(f"  #{p['number']} {p['title']}  {DIM}{p['headRefName']} {short(p['headRefOid'])}{R}")
+        lines.append(f"     {state}  {check}{auto}")
+        if run and run["status"] == "COMPLETED":
+            if run["databaseId"] not in messages:
+                found = api(f"repos/{repo}/check-runs/{run['databaseId']}/annotations", check=False) or []
+                messages[run["databaseId"]] = next(
+                    (a["message"] for a in found if (a.get("title") or "").startswith(CHECK)), "")
+            if messages[run["databaseId"]]:
+                brief = re.sub(r"\b([0-9a-f]{12})[0-9a-f]{28,}\b", r"\1…", messages[run["databaseId"]])
+                lines.append(f"     {DIM}{brief}{R}")
+    return lines
+
+
+def fit(line, width):
+    """Cuts a line to the pane's width, counting only visible characters."""
+    visible, outl, i = 0, [], 0
+    while i < len(line):
+        m = ANSI.match(line, i)
+        if m:
+            outl.append(m.group())
+            i = m.end()
+            continue
+        if visible >= width - 1:
+            outl.append("…")
+            break
+        outl.append(line[i])
+        visible += 1
+        i += 1
+    return "".join(outl) + R
+
+
+# ---------------------------------------------------------------- the window
+
+def self_cmd(*args):
+    return shlex.join([sys.executable, str(Path(__file__).resolve()), *args])
+
+
+def pane_env():
+    return ["-e", f"PATH={base_env()['PATH']}", "-e", f"WRIT_DEMO_HOME={HOME}"]
+
+
+def run_options(args):
+    opts = ["--workers", args.workers, "--worker-timeout", str(args.worker_timeout), "--model", args.model,
+            "--trusted-model", args.trusted_model, "--ci-timeout", str(args.ci_timeout), "--pace", str(args.pace)]
+    return opts + (["--auto"] if args.auto else [])
+
+
+def start(args):
+    prerequisites()
+    cfg = load_config()
+    if not args.no_reset:
+        reset_world(cfg)
+    if sh(["tmux", "has-session", "-t", f"={SESSION}"], check=False).returncode == 0:
+        sh(["tmux", "kill-session", "-t", f"={SESSION}"])
+    cols, rows = shutil.get_terminal_size((240, 64))
+    tm = lambda *a: out(["tmux", *a])  # noqa: E731
+    driver = tm("new-session", "-d", "-s", SESSION, "-n", "writ", "-x", str(max(cols, 160)),
+                "-y", str(max(rows, 48)), "-P", "-F", "#{pane_id}")
+    trusted = tm("split-window", "-h", "-t", driver, "-l", "50%", "-P", "-F", "#{pane_id}")
+    worker = tm("split-window", "-v", "-t", driver, "-l", "55%", "-P", "-F", "#{pane_id}")
+    ci = tm("split-window", "-v", "-t", trusted, "-l", "40%", "-P", "-F", "#{pane_id}")
+    save_state(panes={"driver": driver, "trusted": trusted, "worker": worker, "ci": ci})
+    for opt in (("remain-on-exit", "on"), ("mouse", "on"), ("pane-border-status", "top"),
+                ("pane-border-format", " #{pane_title} "), ("allow-set-title", "off")):
+        tm("set-option", "-t", SESSION, *opt)
+    for pane, title, cmd in (
+            (trusted, "trusted agent: type here", self_cmd("trusted-agent", "--model", args.trusted_model)),
+            (worker, "worker", self_cmd("worker-view")),
+            (ci, "CI and pull requests", self_cmd("ci-view")),
+            (driver, "driver", self_cmd("run", *run_options(args)))):
+        tm("select-pane", "-t", pane, "-T", title)
+        tm("respawn-pane", "-k", "-t", pane, *pane_env(), cmd)
+    tm("select-pane", "-t", trusted)
+    if args.detach:
+        say(f"started: tmux attach -t {SESSION}")
+    elif os.environ.get("TMUX"):
+        os.execvp("tmux", ["tmux", "switch-client", "-t", SESSION])
+    else:
+        os.execvp("tmux", ["tmux", *(["-CC"] if args.cc else []), "attach", "-t", SESSION])
+
+
+def status(_args):
+    cfg = load_config()
+    say(f"{B}{cfg['repo']}{R}  approvals by {cfg['by']}")
+    say(f"keys     {KEYS}  (signing, deploy)")
+    say(f"ledger   {LEDGER}  (the trusted agent's writer clone)")
+    if warning := deploy_key_warning(cfg["repo"]):
+        say(f"{YEL}{warning}{R}")
+    problems = opening_problems(cfg)
+    if problems:
+        say(f"{YEL}not in the opening state:{R}")
+        for p in problems:
+            say(f"  - {p}")
+        return 1
+    say(f"{GRN}in the opening state{R}")
+    return 0
+
+
+def reset(_args):
+    reset_world(load_config())
+
+
+def main():
+    p = argparse.ArgumentParser(prog="writ-demo", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def with_run_options(sp):
+        sp.add_argument("--workers", choices=("live", "scripted"), default="live",
+                        help="the default for each worker beat (the presenter can switch per beat)")
+        sp.add_argument("--auto", action="store_true",
+                        help="no pauses; the driver types the approval to the trusted agent")
+        sp.add_argument("--worker-timeout", type=int, default=150,
+                        help="seconds a live worker gets before the scripted fallback takes over")
+        sp.add_argument("--model", default="sonnet", help="the live workers' model")
+        sp.add_argument("--trusted-model", default="sonnet", help="the trusted agent's model")
+        sp.add_argument("--ci-timeout", type=int, default=300, help="seconds to wait on CI or a merge")
+        sp.add_argument("--pace", type=float, default=3, help="seconds between beats with --auto")
+
+    sp = sub.add_parser("setup", help="one-time setup, then a reset")
+    sp.add_argument("--repo", help="OWNER/NAME (default: this checkout's origin)")
+    sp.add_argument("--by", help="whose approvals the trusted agent records (default: git user.name)")
+    sp.set_defaults(fn=setup)
+    sub.add_parser("reset", help="back to the opening state").set_defaults(fn=reset)
+    sub.add_parser("status", help="is the repository in its opening state?").set_defaults(fn=status)
+    sp = sub.add_parser("start", help="open the tmux window and play")
+    sp.add_argument("--no-reset", action="store_true", help="skip the reset before opening the window")
+    sp.add_argument("--detach", action="store_true", help="leave the window detached")
+    sp.add_argument("--cc", action="store_true", help="attach with tmux -CC (iTerm2's native tmux panes)")
+    with_run_options(sp)
+    sp.set_defaults(fn=start)
+    sp = sub.add_parser("run", help="play the seven beats")
+    with_run_options(sp)
+    sp.set_defaults(fn=play)
+    sp = sub.add_parser("trusted-agent", help="(pane) the trusted agent's Claude Code session")
+    sp.add_argument("--model", default="sonnet")
+    sp.set_defaults(fn=trusted_agent)
+    sub.add_parser("worker-view", help="(pane) the live worker").set_defaults(fn=worker_view)
+    sp = sub.add_parser("ci-view", help="(pane) CI, pull requests, ledger and rules")
+    sp.add_argument("--interval", type=float, default=4)
+    sp.set_defaults(fn=ci_view)
+
+    args = p.parse_args()
+    try:
+        return args.fn(args) or 0
+    except Failure as e:
+        say(f"{RED}writ-demo: {e}{R}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
