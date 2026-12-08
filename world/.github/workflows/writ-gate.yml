@@ -1,0 +1,61 @@
+# The merge gate. A pull request into trunk merges only when every plan in the
+# corpus, as it stands at the pull request's head, has an approval in force on
+# the writ branch, signed by a key on the signer list trunk already holds.
+name: writ gate
+
+on:
+  pull_request:
+    branches: [trunk]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: writ check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: ./.github/actions/writ-tools
+
+      - name: Fetch the ledger and trunk's signer list
+        run: |
+          git fetch --no-tags --depth 1 origin refs/heads/writ:refs/heads/writ "$BASE_SHA"
+          git show "$BASE_SHA:.writ/signers" > "$RUNNER_TEMP/signers"
+
+      - name: corpus check
+        run: corpus check
+
+      - name: writ check
+        run: |
+          entries=$(writ binder corpus list --root docs .git "$HEAD_SHA" | jq -r 'select(.hash) | .id')
+          if [ -z "$entries" ]; then
+            echo "::notice title=writ check::no entry binds at ${HEAD_SHA:0:7}; nothing to check"
+            exit 0
+          fi
+          set +e
+          # shellcheck disable=SC2086 # one argument per entry
+          out=$(writ check $entries --at "$HEAD_SHA" --signers "$RUNNER_TEMP/signers" 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "$out"
+          first=$(printf '%s\n' "$out" | head -n 1)
+          case $rc in
+            0)  echo "::notice title=writ check::$first" ;;
+            10) echo "::error title=writ check blocked the merge::$first" ;;
+            *)  echo "::error title=writ check gave no result (exit $rc)::$first" ;;
+          esac
+          {
+            echo "### writ check at \`${HEAD_SHA:0:7}\` (exit $rc)"
+            echo '```'
+            printf '%s\n' "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
