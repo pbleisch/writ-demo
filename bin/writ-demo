@@ -1217,38 +1217,108 @@ def worker_view(_args):
 
 
 def ci_view(args):
-    """The CI pane: pull requests into trunk, their writ check, the ledger and the rules."""
+    """The CI pane: pull requests into trunk, their writ check, the ledger, the rules and the pushes."""
     cfg = load_config()
     repo = cfg["repo"]
     owner, name = repo.split("/")
-    query = """query($owner: String!, $name: String!, $base: String!, $trunk: String!, $writ: String!) {
+    query = """query($owner: String!, $name: String!, $base: String!, $trunk: String!, $writ: String!,
+                     $workers: String!) {
       repository(owner: $owner, name: $name) {
       pullRequests(baseRefName: $base, first: 8, orderBy: {field: CREATED_AT, direction: DESC}) { nodes {
-        number title state createdAt headRefName headRefOid autoMergeRequest { enabledAt }
+        number title state createdAt headRefName headRefOid autoMergeRequest { enabledAt } mergeCommit { oid }
         commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 20) { nodes {
           ... on CheckRun { databaseId name status conclusion } } } } } } } } }
       trunk: ref(qualifiedName: $trunk) { target { oid } }
-      writ: ref(qualifiedName: $writ) { target { oid } } } }"""
-    refs = {"base": BASE, "trunk": f"refs/heads/{BASE}", "writ": f"refs/heads/{LEDGER_BRANCH}"}
+      writ: ref(qualifiedName: $writ) { target { oid } }
+      workers: refs(refPrefix: $workers, first: 20) { nodes { name target { oid } } } } }"""
+    refs = {"base": BASE, "trunk": f"refs/heads/{BASE}", "writ": f"refs/heads/{LEDGER_BRANCH}",
+            "workers": f"refs/heads/{PREFIX}"}
     messages, ledger, seen_tip = {}, {}, None
+    # The pushes this pane has seen, newest first, and each branch's tip at the last refresh.
+    pushes, tips, seen_reset = [], None, None
     cache = RUN / "ci-cache"
     while True:
+        width, height = shutil.get_terminal_size((100, 30))
         try:
             data = graphql(query, owner=owner, name=name, **refs)["repository"]
             sets = rulesets(repo)
             reset_at = load_state().get("reset_at", "")
-            tip = (data["writ"] or {}).get("target", {}).get("oid")
+            if reset_at != seen_reset:  # a reset starts the feed afresh, from the tips it left
+                pushes[:], tips, seen_reset = [], None, reset_at
+            before, tip = ledger, (data["writ"] or {}).get("target", {}).get("oid")
             if tip != seen_tip:
                 ledger, seen_tip = ledger_summary(repo, cache, tip), tip
-            lines = ci_lines(repo, data, sets, ledger, reset_at, messages)
+            tips = note_pushes(pushes, tips, data, before, ledger)
+            # The pushes, then the blank lines, give way before the pull request in play leaves the pane.
+            for push_rows, spaced in [(n, True) for n in range(PUSH_ROWS, 0, -1)] + [(1, False)]:
+                lines, keep = ci_lines(repo, data, sets, ledger, reset_at, messages, pushes, push_rows, width,
+                                       spaced)
+                if len(pane_rows(lines[:keep], width)) < height:
+                    break
         except Exception as e:  # keep the pane alive through network blips
             lines = [f"{RED}GitHub unreachable: {str(e)[:200]}{R}"]
-        width, height = shutil.get_terminal_size((100, 30))
-        rows = [fit(row, width) for line in lines for row in wrap(line, width - 1).split("\n")][:height - 1]
+        rows = pane_rows(lines, width)[:height - 1]
         # Redraw in place, so the pane never scrolls and the frames never pile up in its history.
         sys.stdout.write("\033[H" + "".join(row + "\033[K\n" for row in rows) + "\033[J")
         sys.stdout.flush()
         time.sleep(args.interval)
+
+
+def pane_rows(lines, width):
+    return [fit(row, width) for line in lines for row in wrap(line, width - 1).split("\n")]
+
+
+PUSH_ROWS = 4  # at most, newest first
+PUSH_KEPT = 8
+PUSH_FRESH = 10  # seconds the newest push stays highlighted
+FRESH = "\033[1;7m" if NO_COLOR else "\033[1;30;46m"
+
+
+def note_pushes(pushes, tips, data, before, ledger):
+    """Adds to pushes, newest first, each branch whose tip moved since the last refresh, and
+    returns the tips now. The first refresh only records the tips. GitHub's events feed lags
+    by minutes, so the tips are the signal: two pushes inside one refresh read as one."""
+    now = {BASE: (data["trunk"] or {}).get("target", {}).get("oid"),
+           LEDGER_BRANCH: (data["writ"] or {}).get("target", {}).get("oid")}
+    for ref in (data.get("workers") or {}).get("nodes", []):
+        now[PREFIX + ref["name"]] = (ref.get("target") or {}).get("oid")
+    now = {b: oid for b, oid in now.items() if oid}
+    if tips is None:
+        return now
+    prs = data["pullRequests"]["nodes"]
+    # Workers first and the writ branch last, the order the work flows in, so the newest is on top.
+    for branch in sorted(now, key=lambda b: (b == LEDGER_BRANCH, b == BASE, b)):
+        old, new = tips.get(branch), now[branch]
+        if old == new:
+            continue
+        if branch == LEDGER_BRANCH:
+            had = {path for path, _ in before.get("acts", [])} if before.get("tip") == old else set()
+            added = [a for path, a in ledger.get("acts", []) if path not in had] if ledger.get("tip") == new else []
+            entries = {}  # acts on one entry read as "accept, close plan:x", to keep the line short
+            for a in added:
+                entries.setdefault(a["entry"], []).append(a["verb"])
+            what = "; ".join(f"{', '.join(verbs)} {entry}" for entry, verbs in entries.items())
+            if what:
+                what = f"+act{'' if len(added) == 1 else 's'} {what}"
+        elif branch == BASE:
+            merged = next((p for p in prs if (p.get("mergeCommit") or {}).get("oid") == new), None)
+            what = f"merge of #{merged['number']}" if merged else ""
+        else:
+            pr = next((p for p in prs if p["headRefName"] == branch), None)
+            what = f"#{pr['number']}" if pr else ""
+        pushes.insert(0, {"at": time.time(), "clock": datetime.datetime.now().strftime("%H:%M:%S"),
+                          "branch": branch, "old": old, "new": new, "what": what})
+    del pushes[PUSH_KEPT:]
+    return now
+
+
+def push_line(push, fresh, pad):
+    """One push: when, which branch, its old and new tip, and what it carried."""
+    old = short(push["old"]) if push["old"] else "(new)  "
+    what = f"  {push['what']}" if push["what"] else ""
+    text = f"{push['branch']:<{pad}} {old} → {short(push['new'])}{what}"
+    # The newest push is highlighted for a few seconds, so a fresh one catches the eye.
+    return f" {FRESH} {push['clock']} {text} {R}" if fresh else f"  {DIM}{push['clock']}{R} {text}"
 
 
 def ledger_summary(repo, cache, tip):
@@ -1270,7 +1340,9 @@ def ledger_summary(repo, cache, tip):
             "verify": report[-1] if report else ""}
 
 
-def ci_lines(repo, data, sets, ledger, reset_at, messages):
+def ci_lines(repo, data, sets, ledger, reset_at, messages, pushes=(), push_rows=PUSH_ROWS, width=0,
+             spaced=True):
+    """The pane's lines, and how many of them must stay in view: up to the pull request in play."""
     now = datetime.datetime.now().strftime("%H:%M:%S")
     lines = [f"{B}CI{R} {repo}{' ' * 4}{DIM}{now}{R}"]
     for label, rname in (("writ branch: only the trusted agent pushes", RULESET_WRIT),
@@ -1293,12 +1365,22 @@ def ci_lines(repo, data, sets, ledger, reset_at, messages):
             lines.append(f"  {DIM}{a['at'][11:19]}{R} {a['verb']} {a['entry']} \"{a.get('words', '')}\"  "
                          f"{DIM}by {a['by']}, recorded by {a['recorded_by']}{R}{mark}")
     lines.append(f"trunk @ {short((data['trunk'] or {}).get('target', {}).get('oid'))}")
-    lines.append("")
+    lines += [""] * spaced
+    pad = max((len(push["branch"]) for push in pushes[:push_rows]), default=0)
+    rows = [push_line(push, i == 0 and time.time() - push["at"] < PUSH_FRESH, pad)
+            for i, push in enumerate(pushes[:push_rows])] or [f"  {DIM}none yet{R}"]
+    if spaced:
+        rows.insert(0, f"{B}pushes to GitHub{R}  {DIM}newest first{R}")
+    else:  # a tight pane gives the newest push its heading's row
+        rows = [f"{B}last push{R}" + rows[0]]
+    lines += [fit(row, width - 1) if width else row for row in rows]  # one row each, so the highlight stays whole
+    lines += [""] * spaced
     lines.append(f"{B}pull requests into trunk{R}")
     prs = [p for p in data["pullRequests"]["nodes"]
            if p["headRefName"].startswith(PREFIX) and p["createdAt"] >= reset_at[:19]]
     if not prs:
         lines.append(f"  {DIM}none yet{R}")
+    keep = len(lines)
     for p in prs:  # newest first, so the one in play stays in view
         runs = [c for n in p["commits"]["nodes"] for c in
                 ((n["commit"].get("statusCheckRollup") or {}).get("contexts", {}).get("nodes", []))
@@ -1324,7 +1406,9 @@ def ci_lines(repo, data, sets, ledger, reset_at, messages):
             if messages[run["databaseId"]]:
                 brief = re.sub(r"\b([0-9a-f]{12})[0-9a-f]{28,}\b", r"\1…", messages[run["databaseId"]])
                 lines.append(f"     {DIM}{brief}{R}")
-    return lines
+        if p is prs[0]:
+            keep = len(lines)
+    return lines, keep
 
 
 def fit(line, width):
