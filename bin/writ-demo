@@ -46,7 +46,7 @@ RUN = HOME / "run"
 LOGS = HOME / "logs"
 WORKER_FEED = RUN / "worker.log"
 
-WRIT_VERSION = "v0.2.0"
+WRIT_VERSION = "v0.3.0"
 CORPUS_VERSION = "v0.1.0"
 BASE = "trunk"
 LEDGER_BRANCH = "writ"

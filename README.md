@@ -60,7 +60,7 @@ bin/writ-demo setup --by "Your Name"
 `--by` is whose approvals the trusted agent records; it defaults to `git config user.name`.
 `--repo OWNER/NAME` defaults to this checkout's `origin`. Setup is safe to run again. It:
 
-- builds writ `v0.2.0` and corpus `v0.1.0` (the versions CI builds) into `~/.writ-demo/bin`;
+- builds writ `v0.3.0` and corpus `v0.1.0` (the versions CI builds) into `~/.writ-demo/bin`;
 - creates the trusted agent's two keys, if they are missing, and replaces a signing key that is
   not a writ 0.2 key, such as one an earlier writ 0.1 setup made;
 - adds the deploy key `writ-demo trusted agent`, with write access, to the repository;
