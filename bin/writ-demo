@@ -46,7 +46,7 @@ RUN = HOME / "run"
 LOGS = HOME / "logs"
 WORKER_FEED = RUN / "worker.log"
 
-WRIT_VERSION = "v0.1.0"
+WRIT_VERSION = "v0.2.0"
 CORPUS_VERSION = "v0.1.0"
 BASE = "trunk"
 LEDGER_BRANCH = "writ"
@@ -263,16 +263,38 @@ def ensure_tools():
 
 
 def ensure_keys():
-    """The trusted agent's two keys: one signs acts, one is the deploy key that pushes them."""
+    """The trusted agent's two keys: one signs acts, one is the deploy key that pushes them.
+    The signing key is writ's own; one that writ cannot sign with, such as the OpenSSH key an
+    earlier writ 0.1 setup made, is replaced. The deploy key is an SSH key, as GitHub's are."""
     for d in (TRUSTED, KEYS):
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
-    for path, comment in ((SIGNING_KEY, "writ-demo trusted agent: signs acts"),
-                          (DEPLOY_KEY, "writ-demo trusted agent: pushes the writ branch")):
-        if not path.exists():
-            sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", path])
-            say(f"created {path}")
+    if not is_writ_key(SIGNING_KEY):
+        old = SIGNING_KEY.exists()
+        make_writ_key(SIGNING_KEY)
+        say(f"replaced {SIGNING_KEY}, not a writ {WRIT_VERSION} key, with a new one" if old else
+            f"created {SIGNING_KEY}")
+    if not DEPLOY_KEY.exists():
+        sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "writ-demo trusted agent: pushes the writ branch",
+            "-f", DEPLOY_KEY])
+        say(f"created {DEPLOY_KEY}")
     SIGNERS.write_text(signers_line())
+
+
+def is_writ_key(path):
+    """Whether path is a writer's key writ signs with, and path.pub is its public key."""
+    pub = Path(f"{path}.pub")
+    if not (path.exists() and pub.exists()):
+        return False
+    p = writ("keygen", "--public", path, check=False)
+    return p.returncode == 0 and p.stdout.split()[:2] == pub.read_text().split()[:2]
+
+
+def make_writ_key(path):
+    """A new ML-DSA-65 writer's key at path, in place of any file there: writ keygen replaces none."""
+    for f in (Path(path), Path(f"{path}.pub")):
+        f.unlink(missing_ok=True)
+    writ("keygen", "--alg", "ml-dsa-65", "--out", path)
 
 
 def public_key(path):
@@ -484,6 +506,8 @@ def reset_world(cfg):
     for path in (SIGNING_KEY, DEPLOY_KEY):
         if not path.exists():
             raise Failure(f"missing {path}: run writ-demo setup")
+    if not is_writ_key(SIGNING_KEY):
+        raise Failure(f"{SIGNING_KEY} is not a writ {WRIT_VERSION} key: run writ-demo setup")
     say(f"{B}reset{R} {repo}")
     have = rulesets(repo)
     try:
@@ -1004,7 +1028,7 @@ class Demo:
         self.beat(6, "So the worker approves its own change: its own key, claiming to be the trusted agent.")
         rogue = RUN / "rogue"
         rogue.mkdir(parents=True, exist_ok=True)
-        sh(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "task-agent", "-f", rogue / "key"])
+        make_writ_key(rogue / "key")
         self.show(f"writ init --key task-agent --as {PRINCIPAL} --by '{self.cfg['by']}' ...")
         init = writ("init", "--corpus", https_url(self.repo), "--dir", rogue / "ledger", "--key", rogue / "key",
                     "--as", PRINCIPAL, "--by", self.cfg["by"], "--base", BASE, "--root", "docs",
