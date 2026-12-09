@@ -61,8 +61,8 @@ bin/writ-demo setup --by "Your Name"
 `--repo OWNER/NAME` defaults to this checkout's `origin`. Setup is safe to run again. It:
 
 - builds writ `v0.3.0` and corpus `v0.1.0` (the versions CI builds) into `~/.writ-demo/bin`;
-- creates the trusted agent's two keys, if they are missing, and replaces a signing key that is
-  not a writ 0.2 key, such as one an earlier writ 0.1 setup made;
+- creates the trusted agent's two keys, if they are missing, and replaces a signing key writ
+  cannot sign with, such as the OpenSSH key an earlier writ 0.1 setup made;
 - adds the deploy key `writ-demo trusted agent`, with write access, to the repository;
 - turns on auto-merge for the repository;
 - then resets: `trunk`, `writ` and both rulesets, as below.
