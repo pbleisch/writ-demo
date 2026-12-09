@@ -1398,7 +1398,10 @@ use framework "AppKit"
 use scripting additions
 on run argv
     set wid to (item 1 of argv) as integer
-    tell application "iTerm" to set {l, t, r, b} to bounds of window id wid
+    tell application "iTerm"
+        if not (exists window id wid) then return
+        set {l, t, r, b} to bounds of window id wid
+    end tell
     set screens to current application's NSScreen's screens() as list
     set primaryHeight to current application's NSMaxY((item 1 of screens)'s frame())
     set cx to (l + r) / 2
