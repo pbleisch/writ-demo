@@ -95,10 +95,18 @@ Open iTerm (or any terminal), make the window large, and run:
 bin/writ-demo start
 ```
 
-It resets the repository, opens a tmux window with four panes and starts the driver. With
-`--cc`, iTerm shows the panes as native panes (`tmux -CC`). The first time, the trusted agent pane
-asks whether to trust its folder: choose "Yes, I trust this folder". Claude Code remembers it. The
-driver waits until you have answered.
+It resets the repository, opens a tmux window with four panes and starts the driver. The first
+time, the trusted agent pane asks whether to trust its folder: choose "Yes, I trust this folder".
+Claude Code remembers it. The driver waits until you have answered.
+
+With `--cc`, the demo shows in iTerm2 as native panes (`tmux -CC`), in a window maximized to the
+screen: it fills the screen but leaves the menu bar and Dock showing, unlike macOS full screen. Run
+from iTerm2, it attaches in that window and maximizes it. Run from any other terminal, it opens
+iTerm2 with a new window that attaches, and your terminal gets its prompt back with one line saying
+where the demo is. The window that ran `tmux -CC` stays in control mode: press esc there (or
+choose Shell > tmux > Detach) to detach and leave the demo running, or run
+`tmux kill-session -t writ-demo` to end it. The first time, macOS asks whether your terminal may
+control iTerm2: allow it. Without iTerm2, `--cc` stops with an error.
 
 ```text
 ┌───────────────────────────┬───────────────────────────┐
