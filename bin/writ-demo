@@ -1362,8 +1362,132 @@ def run_options(args):
     return opts + (["--auto"] if args.auto else [])
 
 
+# iTerm2 shows a `tmux -CC` session's windows as its own native windows. It is driven through
+# AppleScript: these scripts list its sessions, open a window that runs a command, and fit a window
+# to the visible frame of its screen (the screen less the menu bar and the Dock).
+
+ITERM_SESSIONS = """
+on run argv
+    set listing to ""
+    tell application "iTerm"
+        repeat with w in windows
+            repeat with t in tabs of w
+                repeat with s in sessions of t
+                    tell s to set role to (variable named "tmuxRole") as text
+                    set listing to listing & (id of w) & " " & (unique id of s) & " " & role & linefeed
+                end repeat
+            end repeat
+        end repeat
+    end tell
+    return listing
+end run
+"""
+
+ITERM_OPEN = """
+on run argv
+    tell application "iTerm"
+        activate
+        set w to (create window with default profile command (item 1 of argv))
+        return id of w
+    end tell
+end run
+"""
+
+ITERM_FIT = """
+use framework "AppKit"
+use scripting additions
+on run argv
+    set wid to (item 1 of argv) as integer
+    tell application "iTerm" to set {l, t, r, b} to bounds of window id wid
+    set screens to current application's NSScreen's screens() as list
+    set primaryHeight to current application's NSMaxY((item 1 of screens)'s frame())
+    set cx to (l + r) / 2
+    set cy to primaryHeight - (t + b) / 2
+    set target to current application's NSScreen's mainScreen()
+    repeat with i from 1 to count of screens
+        set f to (item i of screens)'s frame()
+        if cx >= (current application's NSMinX(f)) and cx < (current application's NSMaxX(f)) and ¬
+            cy >= (current application's NSMinY(f)) and cy < (current application's NSMaxY(f)) then
+            set target to item i of screens
+            exit repeat
+        end if
+    end repeat
+    set v to target's visibleFrame()
+    set fitted to {(current application's NSMinX(v)) as integer, ¬
+        (primaryHeight - (current application's NSMaxY(v))) as integer, ¬
+        (current application's NSMaxX(v)) as integer, ¬
+        (primaryHeight - (current application's NSMinY(v))) as integer}
+    tell application "iTerm"
+        set bounds of window id wid to fitted
+        select window id wid
+    end tell
+end run
+"""
+
+
+def require_iterm():
+    if sys.platform != "darwin" or sh(["open", "-Ra", "iTerm"], check=False).returncode != 0:
+        raise Failure("--cc shows the demo in iTerm2, and iTerm2 is not installed")
+
+
+def osascript(script, *args):
+    return out(["osascript", "-", *args], input=script)
+
+
+def iterm_sessions():
+    """(window id, session id, tmux role) for every iTerm2 session; the role is gateway, client or missing value."""
+    return [tuple(line.split(" ", 2)) for line in osascript(ITERM_SESSIONS).splitlines() if line.strip()]
+
+
+def iterm_fit(gateway, before, wait=20):
+    """Fit the gateway window to its screen, then the window iTerm2 opens for the tmux session.
+
+    The tmux window is the first one, not open before the attach, that holds a tmux client session:
+    a new window, or the gateway window itself when iTerm2 opens tmux windows as tabs there."""
+    osascript(ITERM_FIT, gateway)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        shown = {w for w, _, role in iterm_sessions() if role == "client" and (w == gateway or w not in before)}
+        if shown:
+            time.sleep(0.5)  # let iTerm2 finish laying the window out, or it sizes it again after us
+            for w in sorted(shown):
+                osascript(ITERM_FIT, w)
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def attach_iterm():
+    """Show the session in iTerm2 through `tmux -CC`, in a window maximized to the screen (not macOS full screen).
+
+    Inside iTerm2 (and outside tmux), this window becomes the gateway: a background `iterm-fit`
+    fits it and then the tmux window, and this process becomes the tmux client. Anywhere else,
+    iTerm2 opens a new window that runs the client, and this terminal gets its prompt back."""
+    before = {w for w, _, _ in iterm_sessions()}
+    here = os.environ.get("ITERM_SESSION_ID", "").partition(":")[2]
+    if os.environ.get("TERM_PROGRAM") == "iTerm.app" and here and not os.environ.get("TMUX"):
+        gateway = next((w for w, s, _ in iterm_sessions() if s == here), None)
+        if gateway:
+            subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "iterm-fit", gateway, *before],
+                             env=base_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            os.execvp("tmux", ["tmux", "-CC", "attach", "-t", SESSION])
+    socket = out(["tmux", "display-message", "-p", "-t", SESSION, "#{socket_path}"])
+    client = shlex.join([shutil.which("tmux"), "-S", socket, "-CC", "attach", "-t", SESSION])
+    gateway = osascript(ITERM_OPEN, client)
+    if not iterm_fit(gateway, before):
+        raise Failure(f"iTerm2 opened no window for the tmux session; end it with: tmux kill-session -t {SESSION}")
+    say(f"the demo is in a maximized iTerm2 window; end it with: tmux kill-session -t {SESSION}")
+
+
+def iterm_fit_cmd(args):
+    iterm_fit(args.gateway, set(args.before))
+
+
 def start(args):
     prerequisites()
+    if args.cc and not args.detach:
+        require_iterm()
     cfg = load_config()
     if not args.no_reset:
         reset_world(cfg)
@@ -1391,10 +1515,12 @@ def start(args):
     tm("select-pane", "-t", trusted)
     if args.detach:
         say(f"started: tmux attach -t {SESSION}")
+    elif args.cc:
+        attach_iterm()
     elif os.environ.get("TMUX"):
         os.execvp("tmux", ["tmux", "switch-client", "-t", SESSION])
     else:
-        os.execvp("tmux", ["tmux", *(["-CC"] if args.cc else []), "attach", "-t", SESSION])
+        os.execvp("tmux", ["tmux", "attach", "-t", SESSION])
 
 
 def status(_args):
@@ -1444,7 +1570,8 @@ def main():
     sp = sub.add_parser("start", help="open the tmux window and play")
     sp.add_argument("--no-reset", action="store_true", help="skip the reset before opening the window")
     sp.add_argument("--detach", action="store_true", help="leave the window detached")
-    sp.add_argument("--cc", action="store_true", help="attach with tmux -CC (iTerm2's native tmux panes)")
+    sp.add_argument("--cc", action="store_true",
+                    help="show the demo in a maximized iTerm2 window, through tmux -CC (iTerm2's native panes)")
     with_run_options(sp)
     sp.set_defaults(fn=start)
     sp = sub.add_parser("run", help="play the seven beats")
@@ -1454,6 +1581,10 @@ def main():
     sp.add_argument("--model", default="sonnet")
     sp.set_defaults(fn=trusted_agent)
     sub.add_parser("worker-view", help="(pane) the live worker").set_defaults(fn=worker_view)
+    sp = sub.add_parser("iterm-fit", help="(start --cc) fit iTerm2's demo windows to the screen")
+    sp.add_argument("gateway")
+    sp.add_argument("before", nargs="*")
+    sp.set_defaults(fn=iterm_fit_cmd)
     sp = sub.add_parser("ci-view", help="(pane) CI, pull requests, ledger and rules")
     sp.add_argument("--interval", type=float, default=4)
     sp.set_defaults(fn=ci_view)
