@@ -46,8 +46,9 @@ RUN = HOME / "run"
 LOGS = HOME / "logs"
 WORKER_FEED = RUN / "worker.log"
 
-WRIT_VERSION = "v0.2.0"
+WRIT_VERSION = "v0.3.0"
 CORPUS_VERSION = "v0.1.0"
+LEDGER_RECORD = "ledger.json"
 BASE = "trunk"
 LEDGER_BRANCH = "writ"
 PREFIX = "demo/"
@@ -248,18 +249,26 @@ def prerequisites():
         raise Failure("gh is not logged in: run gh auth login")
 
 
+TOOLS_STAMP = BIN / ".versions"
+TOOLS_WANT = f"writ {WRIT_VERSION}\ncorpus {CORPUS_VERSION}\n"
+
+
+def tools_current():
+    """Whether BIN holds the writ and corpus builds of the versions CI builds."""
+    return (TOOLS_STAMP.exists() and TOOLS_STAMP.read_text() == TOOLS_WANT
+            and (BIN / "writ").exists() and (BIN / "corpus").exists())
+
+
 def ensure_tools():
     """Builds writ and corpus from their release tags, the same versions CI builds."""
-    stamp = BIN / ".versions"
-    want = f"writ {WRIT_VERSION}\ncorpus {CORPUS_VERSION}\n"
-    if stamp.exists() and stamp.read_text() == want and (BIN / "writ").exists() and (BIN / "corpus").exists():
+    if tools_current():
         return
     BIN.mkdir(parents=True, exist_ok=True)
     for name, version in (("writ", WRIT_VERSION), ("corpus", CORPUS_VERSION)):
         say(f"{DIM}building {name} {version}{R}")
         sh(["go", "install", f"github.com/pbleisch/{name}/cmd/{name}@{version}"],
            env={"GOBIN": str(BIN), "CGO_ENABLED": "0"})
-    stamp.write_text(want)
+    TOOLS_STAMP.write_text(TOOLS_WANT)
 
 
 def ensure_keys():
@@ -457,14 +466,16 @@ def opening_sha(cfg):
         return build_opening(cfg, t)[1]
 
 
-def ledger_acts(repo):
-    """The act files on the writ branch, oldest first, as (path, act) pairs."""
+def ledger_state(repo):
+    """None with no writ branch; otherwise whether its tip holds a ledger record, and its act
+    files, oldest first, as (path, act) pairs."""
     with tempfile.TemporaryDirectory() as t:
         git("init", "-q", "--bare", t)
         ref = f"refs/heads/{LEDGER_BRANCH}"
         if sh(["git", "-C", t, "fetch", "-q", https_url(repo), f"{ref}:{ref}"], env=GH_GIT, check=False).returncode:
             return None
-        return read_acts(t, LEDGER_BRANCH)
+        record = out(["git", "-C", t, "ls-tree", "--name-only", LEDGER_BRANCH, "--", LEDGER_RECORD]) == LEDGER_RECORD
+        return record, read_acts(t, LEDGER_BRANCH)
 
 
 def read_acts(gitdir, rev):
@@ -483,11 +494,17 @@ def opening_problems(cfg):
         problems.append(f"{len(prs)} demo pull request(s) open")
     if branches := remote_demo_branches(repo):
         problems.append(f"{len(branches)} demo branch(es) left")
-    acts = ledger_acts(repo)
-    if acts is None:
+    if not tools_current():
+        problems.append(f"the trusted agent's tools are not writ {WRIT_VERSION} and corpus {CORPUS_VERSION}")
+    ledger = ledger_state(repo)
+    if ledger is None:
         problems.append("there is no writ branch")
-    elif acts:
-        problems.append(f"the ledger already holds {len(acts)} act(s)")
+    else:
+        record, acts = ledger
+        if not record:
+            problems.append(f"the writ branch has no {LEDGER_RECORD}, so writ {WRIT_VERSION} gives no result on it")
+        if acts:
+            problems.append(f"the ledger already holds {len(acts)} act(s)")
     have = rulesets(repo)
     for name in desired_rulesets():
         if have.get(name, {}).get("enforcement") != "active":

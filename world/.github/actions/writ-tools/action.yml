@@ -4,7 +4,7 @@ description: Puts writ and corpus on PATH, built from their release tags and cac
 inputs:
   writ-version:
     description: The writ tag to build.
-    default: v0.2.0
+    default: v0.3.0
   corpus-version:
     description: The corpus tag to build.
     default: v0.1.0
