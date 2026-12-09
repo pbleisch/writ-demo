@@ -1371,12 +1371,14 @@ on run argv
     set listing to ""
     tell application "iTerm"
         repeat with w in windows
-            repeat with t in tabs of w
-                repeat with s in sessions of t
-                    tell s to set role to (variable named "tmuxRole") as text
-                    set listing to listing & (id of w) & " " & (unique id of s) & " " & role & linefeed
+            try
+                repeat with t in tabs of w
+                    repeat with s in sessions of t
+                        tell s to set role to (variable named "tmuxRole") as text
+                        set listing to listing & (id of w) & " " & (unique id of s) & " " & role & linefeed
+                    end repeat
                 end repeat
-            end repeat
+            end try
         end repeat
     end tell
     return listing
