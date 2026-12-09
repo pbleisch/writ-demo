@@ -1385,23 +1385,9 @@ end run
 
 ITERM_OPEN = """
 on run argv
-    set client to item 1 of argv
     tell application "iTerm"
         activate
-        if (item 2 of argv) is "launched" then
-            repeat 20 times
-                if (count of windows) > 0 then exit repeat
-                delay 0.1
-            end repeat
-            if (count of windows) is 1 then
-                set w to window 1
-                if (count of tabs of w) is 1 and (count of sessions of current tab of w) is 1 then
-                    tell current session of w to write text ("exec " & client)
-                    return id of w
-                end if
-            end if
-        end if
-        set w to (create window with default profile command client)
+        set w to (create window with default profile command (item 1 of argv))
         return id of w
     end tell
 end run
@@ -1476,10 +1462,7 @@ def attach_iterm():
 
     Inside iTerm2 (and outside tmux), this window becomes the gateway: a background `iterm-fit`
     fits it and then the tmux window, and this process becomes the tmux client. Anywhere else,
-    iTerm2 opens a new window that runs the client, and this terminal gets its prompt back. When
-    this call launches iTerm2 and it opens just its own one-session window, that window runs the
-    client instead of a second one."""
-    launched = osascript('return application "iTerm" is running') == "false"
+    iTerm2 opens a new window that runs the client, and this terminal gets its prompt back."""
     before = {w for w, _, _ in iterm_sessions()}
     here = os.environ.get("ITERM_SESSION_ID", "").partition(":")[2]
     if os.environ.get("TERM_PROGRAM") == "iTerm.app" and here and not os.environ.get("TMUX"):
@@ -1491,7 +1474,7 @@ def attach_iterm():
             os.execvp("tmux", ["tmux", "-CC", "attach", "-t", SESSION])
     socket = out(["tmux", "display-message", "-p", "-t", SESSION, "#{socket_path}"])
     client = shlex.join([shutil.which("tmux"), "-S", socket, "-CC", "attach", "-t", SESSION])
-    gateway = osascript(ITERM_OPEN, client, "launched" if launched else "running")
+    gateway = osascript(ITERM_OPEN, client)
     if not iterm_fit(gateway, before):
         raise Failure(f"iTerm2 opened no window for the tmux session; end it with: tmux kill-session -t {SESSION}")
     say(f"the demo is in a maximized iTerm2 window; end it with: tmux kill-session -t {SESSION}")
