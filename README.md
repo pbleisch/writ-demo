@@ -103,10 +103,10 @@ With `--cc`, the demo shows in iTerm2 as native panes (`tmux -CC`), in a window 
 screen: it fills the screen but leaves the menu bar and Dock showing, unlike macOS full screen. Run
 from iTerm2, it attaches in that window and maximizes it. Run from any other terminal, it opens
 iTerm2 with a new window that attaches, and your terminal gets its prompt back with one line saying
-where the demo is. The window that ran `tmux -CC` stays in control mode: press Enter on an empty
-line there to detach and leave the demo running, or run `tmux kill-session -t writ-demo` to end
-it. The first time, macOS asks whether your terminal may control iTerm2: allow it. Without iTerm2,
-`--cc` stops with an error.
+where the demo is. The window that ran `tmux -CC` stays in control mode: press esc there (or
+choose Shell > tmux > Detach) to detach and leave the demo running, or run
+`tmux kill-session -t writ-demo` to end it. The first time, macOS asks whether your terminal may
+control iTerm2: allow it. Without iTerm2, `--cc` stops with an error.
 
 ```text
 ┌───────────────────────────┬───────────────────────────┐
