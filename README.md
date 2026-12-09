@@ -48,10 +48,10 @@ and real Claude Code runs as the workers.
 
 ## One-time setup
 
-You need macOS with Python 3.9 or later, Go 1.26 or later, git, tmux, `ssh-keygen`, the `gh` CLI
-logged in as an admin of the repository, and Claude Code logged in. GitHub's SSH host key must be
-in `~/.ssh/known_hosts` (run `ssh -T git@github.com` once). Rulesets need the repository to be
-public, or GitHub Pro.
+You need macOS with Python 3.9 or later, Go 1.27 or later, git, tmux, `ssh-keygen` (for the
+deploy key), the `gh` CLI logged in as an admin of the repository, and Claude Code logged in.
+GitHub's SSH host key must be in `~/.ssh/known_hosts` (run `ssh -T git@github.com` once).
+Rulesets need the repository to be public, or GitHub Pro.
 
 ```sh
 bin/writ-demo setup --by "Your Name"
@@ -60,8 +60,9 @@ bin/writ-demo setup --by "Your Name"
 `--by` is whose approvals the trusted agent records; it defaults to `git config user.name`.
 `--repo OWNER/NAME` defaults to this checkout's `origin`. Setup is safe to run again. It:
 
-- builds writ and corpus `v0.1.0` (the versions CI builds) into `~/.writ-demo/bin`;
-- creates the trusted agent's two keys, if they are missing;
+- builds writ `v0.2.0` and corpus `v0.1.0` (the versions CI builds) into `~/.writ-demo/bin`;
+- creates the trusted agent's two keys, if they are missing, and replaces a signing key that is
+  not a writ 0.2 key, such as one an earlier writ 0.1 setup made;
 - adds the deploy key `writ-demo trusted agent`, with write access, to the repository;
 - turns on auto-merge for the repository;
 - then resets: `trunk`, `writ` and both rulesets, as below.

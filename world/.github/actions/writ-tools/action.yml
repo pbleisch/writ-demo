@@ -4,7 +4,7 @@ description: Puts writ and corpus on PATH, built from their release tags and cac
 inputs:
   writ-version:
     description: The writ tag to build.
-    default: v0.1.0
+    default: v0.2.0
   corpus-version:
     description: The corpus tag to build.
     default: v0.1.0
@@ -21,7 +21,7 @@ runs:
     - if: steps.cache.outputs.cache-hit != 'true'
       uses: actions/setup-go@v7
       with:
-        go-version: '1.26'
+        go-version: '1.27'
         cache: false
 
     - if: steps.cache.outputs.cache-hit != 'true'
