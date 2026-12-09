@@ -126,8 +126,14 @@ control iTerm2: allow it. Without iTerm2, `--cc` stops with an error.
 - **worker**: each worker's run as it happens: what it reads and writes, its commit, its branch
   and pull request. A scripted worker shows its edits the same way.
 - **CI and pull requests**: refreshed every few seconds from GitHub. The two rulesets (on or off),
-  the `writ` branch with its latest acts and whether it verifies, and each pull request of this
-  run with its `writ check` state and verdict, newest first.
+  the `writ` branch with its latest acts and whether it verifies, the pushes to GitHub, and each
+  pull request of this run with its `writ check` state and verdict, newest first. The pushes cover
+  the `writ` branch, `trunk` and this run's worker branches, newest first: when, the branch, its old
+  and new commit, and what the push carried (the acts it added to `writ`, a worker branch's pull
+  request, the pull request a `trunk` merge came from). The newest is highlighted for a few
+  seconds. The pane sees a push as a branch tip that moved between refreshes, so two pushes inside
+  one refresh read as one, and a push GitHub rejects never shows here. The list starts empty at
+  each reset, and on a short pane it shrinks before the pull request in play leaves view.
 
 Whenever the run waits for you, the driver pane shows a yellow bar, three rows tall:
 `▶ WAITING FOR YOU:` and then the keys it takes, such as `press ⏎ Enter for beat 3 · q quit`.
