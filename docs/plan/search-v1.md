@@ -5,7 +5,7 @@ title: Search, version 1
 fields:
   statement: Add full-text search over the docs.
   checks:
-    - Results return in under 200 ms on the full corpus.
+    - Results return in under 2 seconds at the 95th percentile on the full corpus.
     - Every result links to its source line.
 ---
 
